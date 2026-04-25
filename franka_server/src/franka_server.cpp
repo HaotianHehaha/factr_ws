@@ -36,12 +36,31 @@
 
 using namespace factr_teleop;
 
+const char *mode_to_string(LeaderCommand::ControlMode mode)
+{
+    switch (mode)
+    {
+    case LeaderCommand::MODE_UNSPECIFIED:
+        return "MODE_UNSPECIFIED";
+    case LeaderCommand::MODE_TELEOP:
+        return "MODE_TELEOP";
+    case LeaderCommand::MODE_INFERENCE:
+        return "MODE_INFERENCE";
+    default:
+        return "MODE_UNKNOWN";
+    }
+}
+
 // ─── Constants ───────────────────────────────────────────────────────────────
 
 // Per-joint stiffness and damping — matching the libfranka joint_impedance_control example.
 // Wrist joints (5-7) are much lighter, so gains drop off to keep compliance natural.
 // const std::array<double, 7> K_GAINS = {600.0, 600.0, 600.0, 600.0, 250.0, 150.0,  50.0};
 // const std::array<double, 7> D_GAINS = { 50.0,  50.0,  50.0,  50.0,  30.0,  25.0,  15.0};
+
+// constexpr std::array<double, 7> K_GAINS = {120, 120, 120, 120, 45, 28, 12};
+// constexpr std::array<double, 7> D_GAINS =  {12, 12, 12, 12, 10, 7, 5};
+
 
 constexpr std::array<double, 7> K_GAINS = {60.0, 60.0, 60.0, 60.0, 25.0, 15.0, 5.0};
 constexpr std::array<double, 7> D_GAINS = {5.0, 5.0, 5.0, 5.0, 3.0, 2.5, 1.5};
@@ -76,9 +95,15 @@ void signal_handler(int)
 struct SharedData
 {
     std::mutex mutex;
-    std::array<double, 7> target_q{};
-    std::chrono::steady_clock::time_point last_cmd_time;
-    bool has_cmd = false;
+    std::array<double, 7> teleop_q{};
+    std::chrono::steady_clock::time_point teleop_time;
+    LeaderCommand::ControlMode teleop_mode = LeaderCommand::MODE_UNSPECIFIED;
+    bool has_teleop = false;
+
+    std::array<double, 7> inference_q{};
+    std::chrono::steady_clock::time_point inference_time;
+    LeaderCommand::ControlMode inference_mode = LeaderCommand::MODE_UNSPECIFIED;
+    bool has_inference = false;
 };
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
@@ -88,7 +113,8 @@ int main(int argc, char **argv)
     if (argc < 2)
     {
         std::cerr << "Usage: " << argv[0]
-                  << " <robot-ip> [factr-ip] [cmd-port] [state-port]" << std::endl;
+                  << " <robot-ip> [factr-ip] [cmd-port] [state-port] [inference-port]"
+                  << std::endl;
         return -1;
     }
 
@@ -96,6 +122,7 @@ int main(int argc, char **argv)
     std::string factr_ip = (argc > 2) ? argv[2] : "127.0.0.1";
     std::string cmd_port = (argc > 3) ? argv[3] : "5555";
     std::string state_port = (argc > 4) ? argv[4] : "5556";
+    std::string inference_port = (argc > 5) ? argv[5] : "5561";
 
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
@@ -106,19 +133,35 @@ int main(int argc, char **argv)
 
     zmq::context_t context(1);
 
-    // SUB: receives LeaderCommand published by FACTR PC
-    zmq::socket_t sub_socket(context, zmq::socket_type::sub);
-    sub_socket.set(zmq::sockopt::conflate, 1);
-    std::string sub_addr = "tcp://" + factr_ip + ":" + cmd_port;
+    // SUB: receives teleop LeaderCommand published by FACTR PC
+    zmq::socket_t teleop_sub_socket(context, zmq::socket_type::sub);
+    teleop_sub_socket.set(zmq::sockopt::conflate, 1);
+    std::string teleop_sub_addr = "tcp://" + factr_ip + ":" + cmd_port;
     try
     {
-        sub_socket.connect(sub_addr);
-        sub_socket.set(zmq::sockopt::subscribe, "");
-        std::cout << "[ZMQ] SUB connected to " << sub_addr << std::endl;
+        teleop_sub_socket.connect(teleop_sub_addr);
+        teleop_sub_socket.set(zmq::sockopt::subscribe, "");
+        std::cout << "[ZMQ] TELEOP SUB connected to " << teleop_sub_addr << std::endl;
     }
     catch (const zmq::error_t &e)
     {
-        std::cerr << "[ZMQ] Failed to connect SUB: " << e.what() << std::endl;
+        std::cerr << "[ZMQ] Failed to connect TELEOP SUB: " << e.what() << std::endl;
+        return -1;
+    }
+
+    // SUB: receives inference LeaderCommand published by policy process
+    zmq::socket_t inference_sub_socket(context, zmq::socket_type::sub);
+    inference_sub_socket.set(zmq::sockopt::conflate, 1);
+    std::string inference_sub_addr = "tcp://" + factr_ip + ":" + inference_port;
+    try
+    {
+        inference_sub_socket.connect(inference_sub_addr);
+        inference_sub_socket.set(zmq::sockopt::subscribe, "");
+        std::cout << "[ZMQ] INFERENCE SUB connected to " << inference_sub_addr << std::endl;
+    }
+    catch (const zmq::error_t &e)
+    {
+        std::cerr << "[ZMQ] Failed to connect INFERENCE SUB: " << e.what() << std::endl;
         return -1;
     }
 
@@ -140,46 +183,66 @@ int main(int argc, char **argv)
     // ─── Networking Thread ────────────────────────────────────────────────────
 
     // Wake up every 100 ms to check g_running, so Ctrl+C is never ignored.
-    sub_socket.set(zmq::sockopt::rcvtimeo, 100);
+    teleop_sub_socket.set(zmq::sockopt::rcvtimeo, 100);
+    inference_sub_socket.set(zmq::sockopt::rcvtimeo, 100);
 
     std::thread network_thread([&]()
                                {
         LeaderCommand proto_cmd;
-        uint64_t cmd_count = 0;
+        uint64_t teleop_count = 0;
+        uint64_t inference_count = 0;
         auto last_print = std::chrono::steady_clock::now();
 
         while (g_running) {
             try {
-                zmq::message_t msg;
-                auto res = sub_socket.recv(msg, zmq::recv_flags::none);
-                if (!res) continue;  // timeout — loop back and recheck g_running
-                if (proto_cmd.ParseFromArray(msg.data(), msg.size())) {
-                    if (proto_cmd.joint_positions_size() == 7) {
-                        std::array<double, 7> q_in;
-                        for (int i = 0; i < 7; ++i) {
-                            q_in[i] = proto_cmd.joint_positions(i);
-                        }
-                        {
-                            std::lock_guard<std::mutex> lock(shared_data.mutex);
-                            shared_data.target_q = q_in;
-                            shared_data.last_cmd_time = std::chrono::steady_clock::now();
-                            shared_data.has_cmd = true;
-                        }
-                        ++cmd_count;
-
-                        // Print received command at ~2 Hz
-                        auto now = std::chrono::steady_clock::now();
-                        double elapsed = std::chrono::duration<double>(now - last_print).count();
-                        if (elapsed >= 0.5) {
-                            std::cout << "[ZMQ] cmd #" << cmd_count << "  q=[";
-                            for (int i = 0; i < 7; ++i) {
-                                std::cout << std::fixed << std::setprecision(3) << q_in[i];
-                                if (i < 6) std::cout << ", ";
-                            }
-                            std::cout << "]" << std::endl;
-                            last_print = now;
-                        }
+                zmq::message_t teleop_msg;
+                auto teleop_res = teleop_sub_socket.recv(teleop_msg, zmq::recv_flags::dontwait);
+                if (teleop_res && proto_cmd.ParseFromArray(teleop_msg.data(), teleop_msg.size()) &&
+                    proto_cmd.joint_positions_size() == 7) {
+                    std::array<double, 7> q_in;
+                    for (int i = 0; i < 7; ++i) {
+                        q_in[i] = proto_cmd.joint_positions(i);
                     }
+                    {
+                        std::lock_guard<std::mutex> lock(shared_data.mutex);
+                        shared_data.teleop_q = q_in;
+                        shared_data.teleop_time = std::chrono::steady_clock::now();
+                        shared_data.teleop_mode = proto_cmd.control_mode();
+                        shared_data.has_teleop = true;
+                    }
+                    ++teleop_count;
+                }
+
+                zmq::message_t inference_msg;
+                auto inference_res =
+                    inference_sub_socket.recv(inference_msg, zmq::recv_flags::dontwait);
+                if (inference_res &&
+                    proto_cmd.ParseFromArray(inference_msg.data(), inference_msg.size()) &&
+                    proto_cmd.joint_positions_size() == 7) {
+                    std::array<double, 7> q_in;
+                    for (int i = 0; i < 7; ++i) {
+                        q_in[i] = proto_cmd.joint_positions(i);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(shared_data.mutex);
+                        shared_data.inference_q = q_in;
+                        shared_data.inference_time = std::chrono::steady_clock::now();
+                        shared_data.inference_mode = proto_cmd.control_mode();
+                        shared_data.has_inference = true;
+                    }
+                    ++inference_count;
+                }
+
+                auto now = std::chrono::steady_clock::now();
+                double elapsed = std::chrono::duration<double>(now - last_print).count();
+                if (elapsed >= 0.5 && (teleop_count > 0 || inference_count > 0)) {
+                    std::cout << "[ZMQ] rx teleop=" << teleop_count
+                              << " inference=" << inference_count << std::endl;
+                    last_print = now;
+                }
+
+                if (!teleop_res && !inference_res) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 }
             } catch (const zmq::error_t&) {
                 // Socket was closed during shutdown — exit cleanly.
@@ -209,8 +272,8 @@ int main(int argc, char **argv)
                                    {{100.0, 100.0, 100.0, 100.0, 100.0, 100.0}},
                                    {{100.0, 100.0, 100.0, 100.0, 100.0, 100.0}});
 
-        // robot.setJointImpedance({{3000, 3000, 3000, 2500, 2500, 2000, 2000}});
-        robot.setJointImpedance({{300.0, 300.0, 300.0, 250.0, 250.0, 200.0, 200.0}});
+        robot.setJointImpedance({{3000, 3000, 3000, 2500, 2500, 2000, 2000}});
+        // robot.setJointImpedance({{300.0, 300.0, 300.0, 250.0, 250.0, 200.0, 200.0}});
 
         franka::Model model = robot.loadModel();
 
@@ -219,7 +282,8 @@ int main(int argc, char **argv)
         MotionGenerator move_to_home(0.3, HOME_Q);
         robot.control(move_to_home);
         std::cout << "[Franka] Home reached. Starting teleoperation." << std::endl;
-
+        robot.setJointImpedance({{.0, .0, .0, .0, .0, .0, .0}});
+        
         if (!g_running)
         {
             goto cleanup;
@@ -230,6 +294,9 @@ int main(int argc, char **argv)
             // q_filtered is the EMA-smoothed command trajectory.
             // Initialised from state.q on the first tick → zero error, zero torque.
             std::array<double, 7> q_filtered{};
+            std::array<double, 7> q_hold{};
+            bool hold_initialized = false;
+            LeaderCommand::ControlMode active_mode = LeaderCommand::MODE_UNSPECIFIED;
             bool initialized = false;
 
             auto control_callback = [&](const franka::RobotState &state,
@@ -246,16 +313,57 @@ int main(int argc, char **argv)
                 std::array<double, 7> q_desired = q_filtered; // default: hold
                 {
                     std::lock_guard<std::mutex> lock(shared_data.mutex);
-                    if (shared_data.has_cmd)
-                    {
-                        auto now = std::chrono::steady_clock::now();
+                    auto now = std::chrono::steady_clock::now();
+
+                    bool teleop_fresh = false;
+                    bool inference_fresh = false;
+                    if (shared_data.has_teleop) {
                         double age = std::chrono::duration<double>(
-                                         now - shared_data.last_cmd_time)
+                                         now - shared_data.teleop_time)
                                          .count();
-                        if (age < CMD_TIMEOUT_SECONDS)
+                        teleop_fresh = age < CMD_TIMEOUT_SECONDS;
+                    }
+                    if (shared_data.has_inference) {
+                        double age = std::chrono::duration<double>(
+                                         now - shared_data.inference_time)
+                                         .count();
+                        inference_fresh = age < CMD_TIMEOUT_SECONDS;
+                    }
+
+                    LeaderCommand::ControlMode requested_mode = LeaderCommand::MODE_UNSPECIFIED;
+                    if (teleop_fresh && shared_data.teleop_mode == LeaderCommand::MODE_TELEOP) {
+                        requested_mode = LeaderCommand::MODE_TELEOP;
+                        q_desired = shared_data.teleop_q;
+                    } else if (inference_fresh &&
+                               shared_data.inference_mode == LeaderCommand::MODE_INFERENCE) {
+                        requested_mode = LeaderCommand::MODE_INFERENCE;
+                        q_desired = shared_data.inference_q;
+                    } else {
+                        requested_mode = LeaderCommand::MODE_UNSPECIFIED;
+                    }
+
+                    if (requested_mode != active_mode)
+                    {
+                        active_mode = requested_mode;
+                        std::cout << "[CTRL] mode -> " << mode_to_string(active_mode)
+                                  << " (teleop_fresh=" << teleop_fresh
+                                  << ", inference_fresh=" << inference_fresh << ")"
+                                  << std::endl;
+                        if (active_mode == LeaderCommand::MODE_UNSPECIFIED)
                         {
-                            q_desired = shared_data.target_q;
+                            q_hold = state.q;
+                            hold_initialized = true;
                         }
+                    }
+
+                    if (active_mode == LeaderCommand::MODE_UNSPECIFIED)
+                    {
+                        if (!hold_initialized)
+                        {
+                            q_hold = state.q;
+                            hold_initialized = true;
+                        }
+                        q_desired = q_hold;
                     }
                 }
 
@@ -331,8 +439,9 @@ int main(int argc, char **argv)
 
 cleanup:
     g_running = false;
-    // Close the SUB socket first so the network thread's recv() unblocks immediately.
-    sub_socket.close();
+    // Close the SUB sockets first so the network thread's recv() unblocks immediately.
+    teleop_sub_socket.close();
+    inference_sub_socket.close();
     if (network_thread.joinable())
     {
         network_thread.join();

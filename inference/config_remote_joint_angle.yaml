@@ -1,0 +1,75 @@
+franka:
+  hz: 30
+  reset_before_start: true
+  display_image: true
+
+genie:
+  remote_only: true
+  host: '127.0.0.1'
+  port: 8001
+  auto_start: false
+  kill_previous: false
+  prompt: 'Erase the whiteboard.' # 需要修改
+  camera_order:
+    - wrist
+    - side_1
+    - side_2
+  image_size: [192, 256]
+  execution_step: 30
+  domain_name: 'wipe_board_30fps_correction'
+  action_dim: 7
+  denoise_step: 5
+
+inference:
+  max_steps: 5000
+  num_episodes: 10
+  control_hz: 30
+  action_execution_mode: full # partial
+  action_execution_steps: 10
+  temporal_ensemble_exp: 0.01
+  use_ft_data: true
+  max_joint_delta: 0.15
+
+robot:
+  teleop_config_path: ../factr_teleoperator/src/factr_teleop/configs/franka_real.yaml
+  reset_joint_positions: [0.028, -0.454, -0.005, -2.158, -0.054, 1.750, 0.868]
+  disconnect_timeout_s: 1.0
+  wait_for_state_timeout_s: 10.0
+  warmup_seconds: 0.5
+  reset_duration_s: 3.0
+
+sensors:
+  force_sampling_hz: 120.0
+  force_cutoff_hz: 10.0
+  force_lowpass_order: 2
+  force_chunk_size: 60
+  display_image: true
+  ati_config:
+    ip: 192.168.1.1
+    test_times: 3000
+  realsense_cameras:
+    wrist:
+      serial_number: '405622072676'
+      width: 640
+      height: 480
+      fps: 30.0
+      exposure: 40000
+      depth: false
+      crop: [0, null, 0, null]
+    side_1:
+      serial_number: '243322072209'
+      width: 1280
+      height: 720
+      fps: 30.0
+      exposure: 40000
+      depth: false
+      crop: [0, null, 0, null]
+    side_2:
+      serial_number: '347622076290'
+      width: 1280
+      height: 720
+      fps: 30.0
+      exposure: 40000
+      depth: false
+      crop: [0, null, 0, null]
+  image_crop: {}

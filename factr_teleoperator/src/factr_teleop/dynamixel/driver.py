@@ -58,6 +58,10 @@ TORQUE_TO_CURRENT_MAPPING = {
 
 
 class DynamixelDriverProtocol(Protocol):
+    def set_joints(self, joint_angles: Sequence[float]):
+        """Set target joint angles in radians (position mode)."""
+        ...
+
     def set_current(self, currents: Sequence[float]):
         """Set the current for the Dynamixel servos.
 
@@ -108,6 +112,9 @@ class DynamixelDriver(DynamixelDriverProtocol):
         self._groupSyncWrite = GroupSyncWrite(
             self._portHandler, self._packetHandler, ADDR_GOAL_CURRENT, LEN_GOAL_CURRENT,
         )
+        self._groupSyncWritePosition = GroupSyncWrite(
+            self._portHandler, self._packetHandler, ADDR_GOAL_POSITION, LEN_GOAL_POSITION,
+        )
         if not self._portHandler.openPort():
             raise RuntimeError("Failed to open the port")
         if not self._portHandler.setBaudRate(baudrate):
@@ -157,6 +164,27 @@ class DynamixelDriver(DynamixelDriverProtocol):
 
     def close(self):
         self._portHandler.closePort()
+
+    def set_joints(self, joint_angles: Sequence[float]):
+        if len(joint_angles) != len(self._ids):
+            raise ValueError("The length of joint_angles must match the number of servos")
+        if not self._torque_enabled:
+            raise RuntimeError("Torque must be enabled to set joint angles")
+
+        for dxl_id, angle in zip(self._ids, joint_angles):
+            position_value = int(angle * 2048 / np.pi)
+            param_goal_position = [
+                DXL_LOBYTE(DXL_LOWORD(position_value)),
+                DXL_HIBYTE(DXL_LOWORD(position_value)),
+                DXL_LOBYTE(DXL_HIWORD(position_value)),
+                DXL_HIBYTE(DXL_HIWORD(position_value)),
+            ]
+            if not self._groupSyncWritePosition.addParam(dxl_id, param_goal_position):
+                raise RuntimeError(f"Failed to set joint angle for Dynamixel with ID {dxl_id}")
+        dxl_comm_result = self._groupSyncWritePosition.txPacket()
+        if dxl_comm_result != COMM_SUCCESS:
+            raise RuntimeError("Failed to syncwrite goal position")
+        self._groupSyncWritePosition.clearParam()
 
     def set_operating_mode(self, mode: int):
         for dxl_id in self._ids:
@@ -242,6 +270,10 @@ class DynamixelDriver(DynamixelDriverProtocol):
         velocities_in_units = _velocities * 0.229 * 2 * np.pi / 60
         
         return positions_in_radians, velocities_in_units
+
+    def get_positions(self):
+        positions_in_radians, _ = self.get_positions_and_velocities()
+        return positions_in_radians
     
 
     def set_current(self, currents: Sequence[float]):

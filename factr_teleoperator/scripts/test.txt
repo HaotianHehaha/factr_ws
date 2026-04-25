@@ -1,0 +1,4 @@
+python scripts/compute_stl_inertia.py \
+  src/factr_teleop/urdf/meshes/link_3.STL \
+  --mass 0.113 \
+  --scale 0.001

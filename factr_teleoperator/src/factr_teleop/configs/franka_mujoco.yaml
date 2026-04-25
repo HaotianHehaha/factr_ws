@@ -9,8 +9,8 @@ dynamixel:
   # Servo joint directions to match that of the leader arm
   joint_signs: [1, 1, 1, -1, 1, -1, 1, -1]
   # [J1..J7, Gripper] rad, test_06 calibration 后写入
-  joint_offsets: [3.141593, 3.730641, 6.283185, 2.159845, 3.141593, 4.712389, 
-      4.712389, 1.721126]
+  joint_offsets: [4.712389, 2.356194, 3.141593, 2.356194, 3.141593, 4.516039, 
+      1.570796, 1.62602]
 
 mujoco:
   model_path: "franka_fr3/scene.xml"

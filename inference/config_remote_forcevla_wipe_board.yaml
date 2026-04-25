@@ -1,0 +1,134 @@
+franka:
+  hz: 30
+  reset_before_start: true
+  display_image: true
+
+forcevla:
+  host: "127.0.0.1"
+  port: 18000
+  api_key: null
+  prompt: "Erase the whiteboard."
+  camera_order:
+    - wrist
+    - side_1
+    - side_2
+  image_size: [224, 224]
+  base_camera: "side_1"
+  wrist_camera: "wrist"
+  right_camera: "side_2"
+  execution_step: 30
+  action_dim: 7
+  include_prompt: true
+  include_execution_step: true
+
+remote_server:
+  auto_start: true
+  reuse_existing: true
+  ssh_target: "a100-062"
+  workdir: "/data/ForceVLA"
+  python_bin: "/data/miniconda3-yanzeyu/envs/forcevla/bin/python"
+  policy_config: "forcevla_wipe_board_joint_3view_lora_traverse"
+  checkpoint_dir: "/data/ForceVLA/checkpoints/forcevla_wipe_board_joint_3view_lora_traverse/wipe_board_joint_3view_lora_traverse_20260420_1955/49999"
+  port: 8000
+  log_file: "/tmp/forcevla_wipe_board_8000.log"
+  startup_timeout_s: 240.0
+
+recording:
+  auto_start_each_episode: true
+  enable_keyboard_toggle: true
+  local_dir: ./recordings/forcevla_wipe_board
+  filename_prefix: three_view
+  fps: 30.0
+  codec: "mp4v"
+  display_frame_size: [400, 300]
+  window_name: "joint_inference"
+  upload_to_remote_checkpoint: true
+  ssh_target: "a100-062"
+  remote_dir: "/data/ForceVLA/checkpoints/forcevla_wipe_board_joint_3view_lora_traverse/wipe_board_joint_3view_lora_traverse_20260420_1955/49999/recordings"
+
+ssh_tunnel:
+  enable: true
+  ssh_target: "a100-062"
+  local_port: 18000
+  remote_host: "127.0.0.1"
+  remote_port: 8000
+  startup_timeout_s: 20.0
+
+inference:
+  max_steps: 5000
+  num_episodes: 10
+  control_hz: 30
+  action_execution_mode: partial
+  action_execution_steps: 30
+  temporal_ensemble_exp: 0.01
+  use_force_data: true
+  max_joint_delta: 0.15
+
+robot:
+  teleop_config_path: ../factr_teleoperator/src/factr_teleop/configs/franka_real.yaml
+  reset_joint_positions: [0.028, -0.454, -0.005, -2.158, -0.054, 1.750, 0.868]
+  disconnect_timeout_s: 1.0
+  wait_for_state_timeout_s: 10.0
+  warmup_seconds: 0.5
+  initial_gripper_state: 0.0
+  open_threshold: 0.6
+  close_threshold: 0.4
+  open_if_above_threshold: true
+  reset_duration_s: 3.0
+
+ik:
+  xml_path: ../factr_teleoperator/franka_fr3/fr3_with_hand.xml
+  frame_type: site
+  frame_name: custom_tcp
+  joint_names:
+    - fr3_joint1
+    - fr3_joint2
+    - fr3_joint3
+    - fr3_joint4
+    - fr3_joint5
+    - fr3_joint6
+    - fr3_joint7
+  keyframe: null
+  max_iters: 200
+  damping: 0.03
+  step_size: 0.7
+  position_tolerance: 0.002
+  rotation_tolerance: 0.04
+  position_weight: 1.0
+  rotation_weight: 0.35
+
+sensors:
+  force_sampling_hz: 120.0
+  force_cutoff_hz: 10.0
+  force_lowpass_order: 2
+  force_chunk_size: 60
+  display_image: true
+  ati_config:
+    ip: 192.168.1.1
+    test_times: 3000
+  realsense_cameras:
+    wrist:
+      serial_number: "405622072676"
+      width: 640
+      height: 480
+      fps: 30.0
+      exposure: 40000
+      depth: false
+      crop: [0, null, 0, null]
+    side_1:
+      serial_number: "243322072209"
+      width: 1280
+      height: 720
+      fps: 30.0
+      exposure: 40000
+      depth: false
+      crop: [0, null, 0, null]
+    side_2:
+      serial_number: "347622076290"
+      width: 1280
+      height: 720
+      fps: 30.0
+      exposure: 40000
+      depth: false
+      crop: [0, null, 0, null]
+  image_crop: {}

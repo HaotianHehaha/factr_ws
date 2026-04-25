@@ -4,8 +4,14 @@ package factr_teleop;
 
 // FACTR → Franka (Control Command)
 message LeaderCommand {
+    enum ControlMode {
+        MODE_UNSPECIFIED = 0;  // no active upstream controller; server should hold latched q
+        MODE_TELEOP = 1;       // follow joint_positions target
+        MODE_INFERENCE = 2;    // joint_positions target commanded by policy
+    }
     repeated double joint_positions = 1;   // q[7] desired joint positions [rad]
     int64 timestamp_us = 2;
+    ControlMode control_mode = 3;
 }
 
 // FACTR → Recorder (Full Observation for Logging)

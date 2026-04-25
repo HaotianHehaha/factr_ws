@@ -1,0 +1,33 @@
+[project]
+name = "data-collection-final"
+version = "0.1.0"
+description = "Multimodal episode recorder built on top of FrankaDataCollector."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+authors = [
+    { name = "OpenAI Codex" },
+]
+dependencies = [
+    "numpy",
+    "pyyaml",
+    "h5py",
+    "pyzmq",
+    "opencv-python",
+    "scipy",
+    "netft",
+    "glog",
+    "pyrealsense2",
+    "rerun-sdk"=0.24.0,
+    "easyhid"
+]
+
+[project.scripts]
+collect-final-data = "data_collection_final.main:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/data_collection_final"]

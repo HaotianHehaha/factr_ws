@@ -1,0 +1,19 @@
+# Crop format follows data_collection_final camera config:
+# [y0, y1, x0, x1]
+# Use null for y1/x1 to keep the frame boundary.
+
+defaults:
+  output_size: [256, 192]
+
+cameras:
+  - name: side_1
+    crop: [ 16, 144, 64, 240]
+    output_size: [256, 192]
+
+  - name: side_2
+    crop: [0, null, 0, null]
+    output_size: [256, 192]
+
+  - name: wrist
+    crop: [0, null, 0, null]
+    output_size: [256, 192]

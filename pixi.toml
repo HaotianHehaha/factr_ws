@@ -60,14 +60,15 @@ build-franka-server = { cmd = "cmake -B franka_server/build -S franka_server -DC
 sim = { cmd = "python main.py", cwd = "factr_teleoperator", depends-on = ["gen-proto"] }
 
 # Run real Franka teleoperation (on FACTR PC, needs franka_server running on robot PC)
-real = { cmd = "python -c \"import logging; logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(name)s] %(levelname)s: %(message)s', datefmt='%H:%M:%S'); from factr_teleop.factr_teleop_franka_real import FACTRTeleopFrankaReal; t = FACTRTeleopFrankaReal('src/factr_teleop/configs/franka_real.yaml'); t.run()\"", cwd = "factr_teleoperator", depends-on = ["gen-proto"] }
+# Runtime keyboard mode switching (HIL): t -> teleop, f -> follow_external
+real = { cmd = "python main_real.py", cwd = "factr_teleoperator", depends-on = ["gen-proto"] }
 
 # Run Franka server binary
-# robot-ip=192.168.1.100 (Franka controller), factr-ip=127.0.0.1 (same-PC loopback)
-run-franka-server = { cmd = "franka_server/build/franka_server 192.168.1.100 127.0.0.1 5555 5556", depends-on = ["build-franka-server"] }
+# robot-ip=192.168.1.105 (Franka controller), factr-ip=127.0.0.1 (same-PC loopback)
+run-franka-server = { cmd = "franka_server/build/franka_server 192.168.1.105 127.0.0.1 5555 5556", depends-on = ["build-franka-server"] }
 
 # Gripper server — receives GripperAction (OPEN/CLOSE) via ZMQ REP, publishes GripperState via PUB
-run-gripper-server = { cmd = "franka_server/build/franka_gripper_server 192.168.1.100 127.0.0.1 5558 5559", depends-on = ["build-franka-server"] }
+run-gripper-server = { cmd = "franka_server/build/franka_gripper_server 192.168.1.105 127.0.0.1 5558 5559", depends-on = ["build-franka-server"] }
 
 # Launch franka_server + gripper_server each in their own terminal tab
 run-robot-servers = { cmd = "bash -c 'gnome-terminal --tab --title=\"franka_server\" -- bash -c \"pixi run run-franka-server; exec bash\" --tab --title=\"gripper_server\" -- bash -c \"pixi run run-gripper-server; exec bash\"'", depends-on = ["build-franka-server"] }

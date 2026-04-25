@@ -1,0 +1,50 @@
+control:
+  hz: 120.0
+  max_steps: null
+  reset_before_start: true
+  reset_duration_s: 3.0
+  warmup_seconds: 0.5
+  max_joint_delta: 0.1
+  print_status_hz: 2.0
+
+robot:
+  teleop_config_path: ../factr_teleoperator/src/factr_teleop/configs/franka_real.yaml
+  disconnect_timeout_s: 1.0
+  wait_for_state_timeout_s: 10.0
+  initial_gripper_state: 0.0
+  open_threshold: 0.6
+  close_threshold: 0.4
+  open_if_above_threshold: true
+
+ik:
+  xml_path: ../factr_teleoperator/franka_fr3/fr3_with_hand.xml
+  frame_type: site
+  frame_name: custom_tcp
+  joint_names:
+    - fr3_joint1
+    - fr3_joint2
+    - fr3_joint3
+    - fr3_joint4
+    - fr3_joint5
+    - fr3_joint6
+    - fr3_joint7
+  keyframe: null
+  max_iters: 200
+  damping: 0.03
+  step_size: 0.7
+  position_tolerance: 0.002
+  rotation_tolerance: 0.04
+  position_weight: 1.0
+  rotation_weight: 0.35
+
+spacemouse:
+  poll_hz: 100.0
+  deadband: 0.03
+  translation_scale: 0.02
+  rotation_scale: 0.02
+  translation_frame: base
+  rotation_frame: tool
+  use_current_pose_base: true
+  hold_last_target_when_idle: true
+  gripper_close_button: 0
+  gripper_open_button: 1

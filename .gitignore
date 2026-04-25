@@ -34,3 +34,7 @@ runs/
 
 # Keep documentation assets
 !factr_teleoperator/assets/**
+.codex
+imitation_learning/
+.vscode
+lerobot_data/
