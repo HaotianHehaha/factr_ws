@@ -26,6 +26,7 @@ __pycache__/
 # Recorded episode data
 *.npz
 runs/
+inference/recordings/
 
 # Generated images / plots
 *.png
