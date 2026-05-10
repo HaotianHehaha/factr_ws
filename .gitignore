@@ -40,3 +40,6 @@ inference/recordings/
 imitation_learning/
 .vscode
 lerobot_data/
+
+*.safetensors
+residual_model/outputs

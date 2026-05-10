@@ -1,0 +1,39 @@
+data:
+  sample_h5: /home/hanyu/Code/factr_ws/inference/recordings/slice_cucumber_mix/intervention_0000_20260506_215938_residual_samples_t03.h5
+  stats_json: /home/hanyu/Code/factr_ws/inference/recordings/slice_cucumber_mix/intervention_0000_20260506_215938_residual_samples_t03_stats.json
+  val_ratio: 0.1
+  seed: 42
+  normalize_eps: 1.0e-6
+
+model:
+  ft_encoder:
+    module_path: /home/hanyu/Code/factr_ws/residual_model/frozen_encoder/ft_encoder_torch.py
+    encoder_type: mlp
+    checkpoint: /home/hanyu/Code/factr_ws/residual_model/frozen_encoder/action_post_slice_cucumber_mix_ft_v3_pred/2026_05_06_00_24_29/step_30000/diffusion_pytorch_model.safetensors
+    key_prefix: ft_encoder
+    input_dim: 360
+    output_dim: 256
+    freeze: true
+    strict_load: true
+
+  force_projection:
+    output_dim: 64
+
+  residual_mlp:
+    hidden_dims: [256, 256, 256]
+    activation: gelu
+    dropout: 0.1
+
+training:
+  output_dir: /home/hanyu/Code/factr_ws/residual_model/outputs/slice_cucumber_mix_t03
+  device: cuda:0
+  seed: 42
+  batch_size: 128
+  num_workers: 4
+  pin_memory: true
+  epochs: 100
+  lr: 3.0e-4
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  weight_decay: 1.0e-6
+  save_every: 100
