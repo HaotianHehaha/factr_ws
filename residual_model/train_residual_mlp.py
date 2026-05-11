@@ -36,51 +36,80 @@ def load_config(path: Path) -> dict[str, Any]:
     return cfg
 
 
-def train_one_epoch(model, dataloader, optimizer, device):
+def compute_dual_head_loss(outputs, delta_target, gate_target, loss_cfg):
     import torch
     import torch.nn.functional as F
 
+    delta_pred = outputs["delta"]
+    gate_logit = outputs["gate_logit"]
+    delta_loss_on_all = bool(loss_cfg.get("delta_loss_on_all", True))
+    if delta_loss_on_all:
+        delta_loss = F.mse_loss(delta_pred, delta_target)
+    else:
+        per_sample = F.mse_loss(delta_pred, delta_target, reduction="none").mean(dim=1, keepdim=True)
+        mask = gate_target >= 0.5
+        delta_loss = per_sample[mask].mean() if torch.any(mask) else per_sample.mean() * 0.0
+    gate_loss = F.binary_cross_entropy_with_logits(gate_logit, gate_target)
+    loss = (
+        float(loss_cfg.get("delta_weight", 1.0)) * delta_loss
+        + float(loss_cfg.get("gate_weight", 1.0)) * gate_loss
+    )
+    with torch.no_grad():
+        gate_prob = torch.sigmoid(gate_logit)
+        gate_acc = ((gate_prob >= 0.5) == (gate_target >= 0.5)).float().mean()
+    return loss, {
+        "loss": loss,
+        "delta_loss": delta_loss,
+        "gate_loss": gate_loss,
+        "gate_acc": gate_acc,
+    }
+
+
+def train_one_epoch(model, dataloader, optimizer, device, loss_cfg):
     model.train()
-    total_loss = 0.0
+    totals = {"loss": 0.0, "delta_loss": 0.0, "gate_loss": 0.0, "gate_acc": 0.0}
     total_count = 0
     for batch in dataloader:
         force_history = batch["force_history"].to(device, non_blocking=True)
         other_input = batch["other_input"].to(device, non_blocking=True)
-        target = batch["target"].to(device, non_blocking=True)
+        delta_target = batch["delta_target"].to(device, non_blocking=True)
+        gate_target = batch["gate_target"].to(device, non_blocking=True)
 
-        pred = model(force_history, other_input)
-        loss = F.mse_loss(pred, target)
+        outputs = model(force_history, other_input)
+        loss, metrics = compute_dual_head_loss(outputs, delta_target, gate_target, loss_cfg)
 
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         optimizer.step()
 
-        batch_size = int(target.shape[0])
-        total_loss += float(loss.detach().cpu()) * batch_size
+        batch_size = int(delta_target.shape[0])
+        for key in totals:
+            totals[key] += float(metrics[key].detach().cpu()) * batch_size
         total_count += batch_size
-    return total_loss / max(total_count, 1)
+    return {key: value / max(total_count, 1) for key, value in totals.items()}
 
 
-def evaluate(model, dataloader, device):
+def evaluate(model, dataloader, device, loss_cfg):
     import torch
-    import torch.nn.functional as F
 
     if dataloader is None:
         return None
     model.eval()
-    total_loss = 0.0
+    totals = {"loss": 0.0, "delta_loss": 0.0, "gate_loss": 0.0, "gate_acc": 0.0}
     total_count = 0
     with torch.no_grad():
         for batch in dataloader:
             force_history = batch["force_history"].to(device, non_blocking=True)
             other_input = batch["other_input"].to(device, non_blocking=True)
-            target = batch["target"].to(device, non_blocking=True)
-            pred = model(force_history, other_input)
-            loss = F.mse_loss(pred, target)
-            batch_size = int(target.shape[0])
-            total_loss += float(loss.detach().cpu()) * batch_size
+            delta_target = batch["delta_target"].to(device, non_blocking=True)
+            gate_target = batch["gate_target"].to(device, non_blocking=True)
+            outputs = model(force_history, other_input)
+            _, metrics = compute_dual_head_loss(outputs, delta_target, gate_target, loss_cfg)
+            batch_size = int(delta_target.shape[0])
+            for key in totals:
+                totals[key] += float(metrics[key].detach().cpu()) * batch_size
             total_count += batch_size
-    return total_loss / max(total_count, 1)
+    return {key: value / max(total_count, 1) for key, value in totals.items()}
 
 
 def main() -> None:
@@ -88,7 +117,7 @@ def main() -> None:
 
     try:
         import torch
-        from torch.utils.data import DataLoader, Subset
+        from torch.utils.data import DataLoader, Subset, WeightedRandomSampler
     except ModuleNotFoundError as exc:
         raise ModuleNotFoundError(
             "Training requires PyTorch in the active environment. "
@@ -103,6 +132,7 @@ def main() -> None:
     data_cfg = cfg["data"]
     train_cfg = cfg["training"]
     model_cfg = cfg["model"]
+    loss_cfg = cfg.get("loss", {})
 
     seed = int(data_cfg.get("seed", train_cfg.get("seed", 42)))
     set_seed(seed)
@@ -136,10 +166,22 @@ def main() -> None:
     batch_size = int(train_cfg.get("batch_size", 128))
     num_workers = int(train_cfg.get("num_workers", 4))
     pin_memory = bool(train_cfg.get("pin_memory", device.type == "cuda"))
+    train_sampler = None
+    train_shuffle = True
+    if bool(data_cfg.get("balanced_sampling", True)):
+        weights = dataset.balanced_sampling_weights(train_idx)
+        train_sampler = WeightedRandomSampler(
+            weights=torch.as_tensor(weights, dtype=torch.double),
+            num_samples=len(train_dataset),
+            replacement=True,
+        )
+        train_shuffle = False
+
     train_loader = DataLoader(
         train_dataset,
         batch_size=batch_size,
-        shuffle=True,
+        shuffle=train_shuffle,
+        sampler=train_sampler,
         num_workers=num_workers,
         pin_memory=pin_memory,
         drop_last=False,
@@ -174,7 +216,11 @@ def main() -> None:
         yaml.safe_dump(cfg, f, sort_keys=False)
     shutil.copy2(args.config.expanduser().resolve(), output_dir / "source_config.yaml")
 
-    print(f"dataset samples: {len(dataset)} train={len(train_dataset)} val={0 if val_dataset is None else len(val_dataset)}")
+    print(
+        f"dataset samples: {len(dataset)} positives={dataset.positive_count} negatives={dataset.negative_count} "
+        f"train={len(train_dataset)} val={0 if val_dataset is None else len(val_dataset)} "
+        f"balanced_sampling={train_sampler is not None}"
+    )
     print(f"force_history_shape={dataset.force_history_shape} other_input_dim={dataset.other_input_dim} target_dim={dataset.target_dim}")
     print(f"device={device} output_dir={output_dir}")
 
@@ -185,10 +231,12 @@ def main() -> None:
 
     for epoch in range(1, epochs + 1):
         start = time.time()
-        train_loss = train_one_epoch(model, train_loader, optimizer, device)
-        val_loss = evaluate(model, val_loader, device)
+        train_metrics = train_one_epoch(model, train_loader, optimizer, device, loss_cfg)
+        val_metrics = evaluate(model, val_loader, device, loss_cfg)
         global_step += len(train_loader)
 
+        train_loss = float(train_metrics["loss"])
+        val_loss = None if val_metrics is None else float(val_metrics["loss"])
         monitor_loss = train_loss if val_loss is None else val_loss
         is_best = monitor_loss < best_val_loss
         if is_best:
@@ -198,7 +246,13 @@ def main() -> None:
             "epoch": epoch,
             "global_step": global_step,
             "train_loss": train_loss,
+            "train_delta_loss": float(train_metrics["delta_loss"]),
+            "train_gate_loss": float(train_metrics["gate_loss"]),
+            "train_gate_acc": float(train_metrics["gate_acc"]),
             "val_loss": val_loss,
+            "val_delta_loss": None if val_metrics is None else float(val_metrics["delta_loss"]),
+            "val_gate_loss": None if val_metrics is None else float(val_metrics["gate_loss"]),
+            "val_gate_acc": None if val_metrics is None else float(val_metrics["gate_acc"]),
             "best_val_loss": best_val_loss,
             "elapsed_s": time.time() - start,
         }

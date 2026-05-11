@@ -71,6 +71,23 @@ def load_safetensors_prefix(module: nn.Module, checkpoint: str | Path, key_prefi
     module.load_state_dict(filtered, strict=strict)
 
 
+def make_mlp_layers(
+    input_dim: int,
+    hidden_dims: list[int],
+    *,
+    activation: str,
+    dropout: float,
+) -> tuple[nn.Sequential, int]:
+    layers: list[nn.Module] = []
+    dims = [int(input_dim), *[int(dim) for dim in hidden_dims]]
+    for in_dim, out_dim in zip(dims[:-1], dims[1:]):
+        layers.append(nn.Linear(in_dim, out_dim))
+        layers.append(make_activation(activation))
+        if dropout > 0.0:
+            layers.append(nn.Dropout(float(dropout)))
+    return nn.Sequential(*layers), int(dims[-1])
+
+
 class ResidualMLPPolicy(nn.Module):
     def __init__(
         self,
@@ -79,7 +96,9 @@ class ResidualMLPPolicy(nn.Module):
         output_dim: int,
         *,
         force_projection_dim: int = 64,
-        hidden_dims: list[int] | None = None,
+        shared_hidden_dims: list[int] | None = None,
+        delta_head_hidden_dims: list[int] | None = None,
+        gate_head_hidden_dims: list[int] | None = None,
         activation: str = "gelu",
         dropout: float = 0.0,
         freeze_ft_encoder: bool = True,
@@ -96,15 +115,30 @@ class ResidualMLPPolicy(nn.Module):
             make_activation(activation),
         )
 
-        mlp_dims = [int(force_projection_dim) + int(other_input_dim), *(hidden_dims or [256, 256, 256])]
-        layers: list[nn.Module] = []
-        for in_dim, out_dim in zip(mlp_dims[:-1], mlp_dims[1:]):
-            layers.append(nn.Linear(in_dim, out_dim))
-            layers.append(make_activation(activation))
-            if dropout > 0.0:
-                layers.append(nn.Dropout(float(dropout)))
-        layers.append(nn.Linear(mlp_dims[-1], int(output_dim)))
-        self.mlp = nn.Sequential(*layers)
+        shared_hidden_dims = shared_hidden_dims or [256, 256]
+        delta_head_hidden_dims = delta_head_hidden_dims or [256, 256]
+        gate_head_hidden_dims = gate_head_hidden_dims or [128, 128]
+        trunk_input_dim = int(force_projection_dim) + int(other_input_dim)
+        self.shared_mlp, shared_output_dim = make_mlp_layers(
+            trunk_input_dim,
+            shared_hidden_dims,
+            activation=activation,
+            dropout=dropout,
+        )
+        self.delta_head, delta_head_dim = make_mlp_layers(
+            shared_output_dim,
+            delta_head_hidden_dims,
+            activation=activation,
+            dropout=dropout,
+        )
+        self.gate_head, gate_head_dim = make_mlp_layers(
+            shared_output_dim,
+            gate_head_hidden_dims,
+            activation=activation,
+            dropout=dropout,
+        )
+        self.delta_output = nn.Linear(delta_head_dim, int(output_dim))
+        self.gate_output = nn.Linear(gate_head_dim, 1)
 
     def train(self, mode: bool = True):
         super().train(mode)
@@ -112,14 +146,18 @@ class ResidualMLPPolicy(nn.Module):
             self.ft_encoder.eval()
         return self
 
-    def forward(self, force_history: torch.Tensor, other_input: torch.Tensor) -> torch.Tensor:
+    def forward(self, force_history: torch.Tensor, other_input: torch.Tensor) -> dict[str, torch.Tensor]:
         if self.freeze_ft_encoder:
             with torch.no_grad():
                 ft_feature = self.ft_encoder(force_history)
         else:
             ft_feature = self.ft_encoder(force_history)
         force_feature = self.force_projection(ft_feature)
-        return self.mlp(torch.cat([force_feature, other_input], dim=-1))
+        shared = self.shared_mlp(torch.cat([force_feature, other_input], dim=-1))
+        return {
+            "delta": self.delta_output(self.delta_head(shared)),
+            "gate_logit": self.gate_output(self.gate_head(shared)),
+        }
 
 
 def build_model(cfg: dict[str, Any], other_input_dim: int, output_dim: int) -> ResidualMLPPolicy:
@@ -152,8 +190,35 @@ def build_model(cfg: dict[str, Any], other_input_dim: int, output_dim: int) -> R
         other_input_dim=other_input_dim,
         output_dim=output_dim,
         force_projection_dim=int(cfg.get("force_projection", {}).get("output_dim", 64)),
-        hidden_dims=list(cfg.get("residual_mlp", {}).get("hidden_dims", [256, 256, 256])),
-        activation=str(cfg.get("residual_mlp", {}).get("activation", "gelu")),
-        dropout=float(cfg.get("residual_mlp", {}).get("dropout", 0.0)),
+        shared_hidden_dims=list(
+            cfg.get("shared_mlp", {}).get(
+                "hidden_dims",
+                cfg.get("residual_mlp", {}).get("shared_hidden_dims", [256, 256]),
+            )
+        ),
+        delta_head_hidden_dims=list(
+            cfg.get("delta_head", {}).get(
+                "hidden_dims",
+                cfg.get("residual_mlp", {}).get("delta_head_hidden_dims", [256, 256]),
+            )
+        ),
+        gate_head_hidden_dims=list(
+            cfg.get("gate_head", {}).get(
+                "hidden_dims",
+                cfg.get("residual_mlp", {}).get("gate_head_hidden_dims", [128, 128]),
+            )
+        ),
+        activation=str(
+            cfg.get("shared_mlp", {}).get(
+                "activation",
+                cfg.get("residual_mlp", {}).get("activation", "gelu"),
+            )
+        ),
+        dropout=float(
+            cfg.get("shared_mlp", {}).get(
+                "dropout",
+                cfg.get("residual_mlp", {}).get("dropout", 0.0),
+            )
+        ),
         freeze_ft_encoder=bool(ft_cfg.get("freeze", True)),
     )
