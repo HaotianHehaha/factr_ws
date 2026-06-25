@@ -65,7 +65,7 @@ cd data_collection_final
 # If needed, install package deps into your uv/.venv environment first
 uv pip install -e .
 
-python -m data_collection_final.main --config configs/example.yaml
+python -m data_collection_final.main --config configs/example2.yaml
 ```
 
 Or:

@@ -178,8 +178,12 @@ class FACTRTeleopFrankaReal(FACTRTeleop):
         leader_arm_pos,
         leader_gripper_pos,
         command_mode: int = _CMD_MODE_TELEOP,
+        active_mode: int | None = None,
     ):
         """Sends leader joint positions to Franka and publishes full leader state."""
+        if active_mode is None:
+            active_mode = _CMD_MODE_TELEOP if command_mode == _CMD_MODE_TELEOP else command_mode
+
         # ── Disconnect detection ──────────────────────────────────────────────
         if not self._zmq_client.is_connected(timeout=_DISCONNECT_TIMEOUT_S):
             print(
@@ -261,6 +265,7 @@ class FACTRTeleopFrankaReal(FACTRTeleop):
             tau_leader=self.leader_arm_tau,
             follower_state=follower_state,
             gripper_action=gripper_action_code,
+            active_mode=active_mode,
         )
 
         # 4. Also publish LeaderState on port 5557 (legacy / other subscribers)
@@ -275,8 +280,19 @@ class FACTRTeleopFrankaReal(FACTRTeleop):
         ##
         scaled_arm[3] *= 0.5
         scaled_arm[1] *= 0.5
+        # scaled_arm[0] *= 0.3
         ##
         self.leader_arm_tau = scaled_arm
+        if getattr(self, "_log_next_teleop_torque", False):
+            motor_torque = np.append(scaled_arm, 0.0) * self.joint_signs
+            motor_current_ma = self.driver.torque_to_current_map * motor_torque
+            logger.info(
+                "[FrankaReal-HIL-DIAG] first teleop torque after switch | "
+                f"controller_tau={np.round(torque_arm, 3)} | "
+                f"scaled_tau={np.round(scaled_arm, 3)} | "
+                f"motor_current_ma={np.round(motor_current_ma, 1)}"
+            )
+            self._log_next_teleop_torque = False
         super().set_leader_joint_torque(scaled_arm, 0.0)
 
     def friction_compensation(self, arm_joint_vel):
@@ -320,6 +336,8 @@ class FACTRHILTeleopFrankaReal(FACTRTeleopFrankaReal):
         self._follow_ema_alpha = float(hil_cfg.get("follow_ema_alpha", 0.2))
         self._follow_filtered_goal = None
         self._last_inference_goal = None
+        self._last_hil_diag_print = 0.0
+        self._log_next_teleop_torque = False
         print("[FrankaReal-HIL] keyboard controls: t -> teleop, f -> follow_external")
         print(
             f"[FrankaReal-HIL] inference timeout: {self._inference_timeout_s:.3f}s "
@@ -374,12 +392,66 @@ class FACTRHILTeleopFrankaReal(FACTRTeleopFrankaReal):
         if requested is not None:
             self._switch_mode(requested)
 
+    def _log_hil_joint_snapshot(
+        self,
+        label: str,
+        raw_goal: np.ndarray | None = None,
+        q_goal: np.ndarray | None = None,
+        force: bool = False,
+    ):
+        now = time.monotonic()
+        if not force and now - self._last_hil_diag_print < 1.0:
+            return
+        self._last_hil_diag_print = now
+
+        raw = getattr(self, "_last_raw_joint_pos", None)
+        unwrapped = getattr(self, "_last_raw_joint_pos_unwrapped", None)
+        wrap_delta = getattr(self, "_last_raw_wrap_delta", None)
+
+        parts = [f"[FrankaReal-HIL-DIAG] {label}"]
+        if raw is not None:
+            parts.append(f"raw={np.round(raw[:self.num_arm_joints], 3)}")
+        if unwrapped is not None:
+            q = (
+                unwrapped[: self.num_arm_joints]
+                - self.joint_offsets[: self.num_arm_joints]
+            ) * self.joint_signs[: self.num_arm_joints]
+            parts.append(f"q={np.round(q, 3)}")
+        if wrap_delta is not None and np.max(np.abs(wrap_delta)) > 1e-4:
+            parts.append(f"wrap_delta={np.round(wrap_delta[:self.num_arm_joints], 3)}")
+        if raw_goal is not None:
+            parts.append(f"raw_goal={np.round(raw_goal[:self.num_arm_joints], 3)}")
+            if unwrapped is not None:
+                parts.append(
+                    "raw_goal_delta="
+                    f"{np.round(raw_goal[:self.num_arm_joints] - unwrapped[:self.num_arm_joints], 3)}"
+                )
+        if q_goal is not None and unwrapped is not None:
+            q = (
+                unwrapped[: self.num_arm_joints]
+                - self.joint_offsets[: self.num_arm_joints]
+            ) * self.joint_signs[: self.num_arm_joints]
+            parts.append(f"q_goal={np.round(q_goal[:self.num_arm_joints], 3)}")
+            parts.append(f"q_goal_delta={np.round(q_goal[:self.num_arm_joints] - q, 3)}")
+
+        logger.info(" | ".join(parts))
+
     def _switch_mode(self, mode: str):
         if mode not in (self.MODE_TELEOP, self.MODE_FOLLOW_EXTERNAL):
             logger.warning(f"[FrankaReal-HIL] unsupported mode: {mode}")
             return
         if mode == self._active_mode:
             return
+
+        previous_mode = self._active_mode
+        try:
+            self.get_leader_joint_states()
+            self._log_hil_joint_snapshot(
+                f"before switch {previous_mode}->{mode}",
+                force=True,
+            )
+        except Exception as exc:
+            logger.warning(f"[FrankaReal-HIL] pre-switch diagnostic read failed: {exc}")
 
         target_driver_mode = (
             CURRENT_CONTROL_MODE
@@ -391,6 +463,9 @@ class FACTRHILTeleopFrankaReal(FACTRTeleopFrankaReal):
             self.driver.set_operating_mode(target_driver_mode)
             self.driver.verify_operating_mode(target_driver_mode)
             self.driver.set_torque_mode(True)
+            if mode == self.MODE_TELEOP:
+                self.driver.set_current([0.0] * self.num_motors)
+                self._log_next_teleop_torque = True
         except Exception as exc:
             logger.error(f"[FrankaReal-HIL] failed to switch to {mode}: {exc}")
             self._running = False
@@ -399,10 +474,19 @@ class FACTRHILTeleopFrankaReal(FACTRTeleopFrankaReal):
         self._active_mode = mode
         if mode != self.MODE_FOLLOW_EXTERNAL:
             self._follow_filtered_goal = None
+            self._last_inference_goal = None
         logger.info(
             f"[FrankaReal-HIL] mode switched to {self._active_mode} "
             f"(driver mode={target_driver_mode})"
         )
+        try:
+            self.get_leader_joint_states()
+            self._log_hil_joint_snapshot(
+                f"after switch {previous_mode}->{mode}",
+                force=True,
+            )
+        except Exception as exc:
+            logger.warning(f"[FrankaReal-HIL] post-switch diagnostic read failed: {exc}")
 
     def _get_smoothed_follow_goal(self, raw_goal: np.ndarray) -> np.ndarray:
         if self._follow_filtered_goal is None:
@@ -432,7 +516,7 @@ class FACTRHILTeleopFrankaReal(FACTRTeleopFrankaReal):
         )
         if inference_joint_pos is None:
             logger.debug(
-                "[FrankaReal-HIL] no fresh inference command; keep leader at current joints"
+                "[FrankaReal-HIL] no fresh inference command; using fallback follow goal"
             )
             # leader_joint_goal = (
             #     leader_arm_pos / self.joint_signs[: self.num_arm_joints]
@@ -440,17 +524,31 @@ class FACTRHILTeleopFrankaReal(FACTRTeleopFrankaReal):
             # )
             # leader_joint_goal = self._last_inference_goal
 
-            if self._last_inference_goal is None:
+            if self._last_inference_goal is None and follower_state is not None:
                 follower_joint_pos = np.array(
-                follower_state.joint_positions[: self.num_arm_joints], dtype=float
-            )
+                    follower_state.joint_positions[: self.num_arm_joints], dtype=float
+                )
                 leader_joint_goal = (
                     follower_joint_pos / self.joint_signs[: self.num_arm_joints]
                     + self.joint_offsets[: self.num_arm_joints]
                 )
+                q_goal = follower_joint_pos
+                goal_source = "follower_state"
+
+            elif self._last_inference_goal is None:
+                leader_joint_goal = (
+                    leader_arm_pos / self.joint_signs[: self.num_arm_joints]
+                    + self.joint_offsets[: self.num_arm_joints]
+                )
+                q_goal = leader_arm_pos
+                goal_source = "current_leader"
 
             else:
                 leader_joint_goal = self._last_inference_goal
+                q_goal = (
+                    leader_joint_goal - self.joint_offsets[: self.num_arm_joints]
+                ) * self.joint_signs[: self.num_arm_joints]
+                goal_source = "last_inference"
                 
 
         else:
@@ -458,12 +556,21 @@ class FACTRHILTeleopFrankaReal(FACTRTeleopFrankaReal):
                 inference_joint_pos / self.joint_signs[: self.num_arm_joints]
                 + self.joint_offsets[: self.num_arm_joints]
             )
-
-            self._last_inference_goal = leader_joint_goal
+            self._last_inference_goal = leader_joint_goal.copy()
+            q_goal = inference_joint_pos
+            goal_source = "inference"
 
         smoothed_goal = self._get_smoothed_follow_goal(leader_joint_goal)
         gripper_raw = leader_gripper_pos / self.joint_signs[-1] + self.joint_offsets[-1]
         full_goal = np.concatenate([smoothed_goal, [gripper_raw]])
+        smoothed_q_goal = (
+            smoothed_goal - self.joint_offsets[: self.num_arm_joints]
+        ) * self.joint_signs[: self.num_arm_joints]
+        self._log_hil_joint_snapshot(
+            f"follow_external source={goal_source}",
+            raw_goal=full_goal,
+            q_goal=smoothed_q_goal,
+        )
         self.driver.set_joints(full_goal)
         self.leader_arm_tau = np.zeros(self.num_arm_joints)
 
@@ -471,6 +578,7 @@ class FACTRHILTeleopFrankaReal(FACTRTeleopFrankaReal):
             leader_arm_pos,
             leader_gripper_pos,
             command_mode=_CMD_MODE_UNSPECIFIED,
+            active_mode=_CMD_MODE_INFERENCE,
         )
 
 

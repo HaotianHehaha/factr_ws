@@ -255,7 +255,7 @@ class GenieJointInferenceRunner:
         self.robot.update_gripper_state(target_gripper)
         self.last_q_target = q_target.astype(np.float32, copy=False)
 
-        # time.sleep(0.005)
+        time.sleep(1.0/self.control_hz-0.004)
 
         return {
             'ik_success': bool(ik_result.success),
@@ -311,6 +311,8 @@ class GenieJointInferenceRunner:
             inference_start_time = time.perf_counter()
             action_chunk = self.policy.infer(genie_obs, self.use_ft_data)
             action_chunk = self._normalize_action_chunk(action_chunk)
+            # print(action_chunk[:2])
+            # import pdb; pdb.set_trace()
             inference_time = time.perf_counter() - inference_start_time
             inference_times.append(inference_time)
 
@@ -346,9 +348,9 @@ class GenieJointInferenceRunner:
             print(
                 f'Steps: {step}/{self.max_steps} | '
                 f'IK failures: {ik_failures} | '
-                # f'obs: {observation_time * 1e3:.1f} ms | '
-                # f'infer: {inference_time * 1e3:.1f} ms | '
-                # f'exec chunk: {action_chunk_execution_time * 1e3:.1f} ms | '
+                f'obs: {observation_time * 1e3:.1f} ms | '
+                f'infer: {inference_time * 1e3:.1f} ms | '
+                f'exec chunk: {action_chunk_execution_time * 1e3:.1f} ms | '
                 f'last pos err: {last_pos_error:.4f} m | '
                 f'last rot err: {last_rot_error:.4f} rad | '
                 f'time: {elapsed:.1f}s'

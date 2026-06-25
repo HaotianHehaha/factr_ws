@@ -4,7 +4,7 @@ teleop:
   connect_timeout_s: 5.0
 
 output:
-  directory: "../runs/cut_the_cucumber"
+  directory: "../runs/pivot_box"
   prefix: "episode"
 
 cameras:

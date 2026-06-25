@@ -14,18 +14,15 @@ from typing import Any
 import numpy as np
 import websockets.sync.client
 
-try:
-    import cv2
-except ImportError:
-    cv2 = None
-    from PIL import Image
+from inference.video_transform import VideoTransformPreprocessor, resolve_optional_path
 
 
 class ForceVLAPolicyClient:
-    def __init__(self, config: dict[str, Any]):
+    def __init__(self, config: dict[str, Any], config_base_dir: str | Path | None = None):
         forcevla_cfg = config.get("forcevla", {})
         tunnel_cfg = config.get("ssh_tunnel", {})
         remote_server_cfg = config.get("remote_server", {})
+        config_base_dir_path = None if config_base_dir is None else Path(config_base_dir).resolve()
 
         self._host = str(forcevla_cfg.get("host", "127.0.0.1"))
         self._port = int(forcevla_cfg.get("port", 18000))
@@ -42,6 +39,13 @@ class ForceVLAPolicyClient:
         self._api_key = forcevla_cfg.get("api_key")
         self._connect_timeout_s = float(forcevla_cfg.get("connect_timeout_s", 5.0))
         self._include_execution_step = bool(forcevla_cfg.get("include_execution_step", True))
+        self._image_preprocessor = VideoTransformPreprocessor(
+            image_size=self._image_size,
+            config_path=resolve_optional_path(forcevla_cfg.get("video_transform_config_path"), config_base_dir_path),
+            display_preprocessed_image=bool(forcevla_cfg.get("display_preprocessed_image", False)),
+            display_window_name=str(forcevla_cfg.get("display_window_name", "ForceVLA Input Preview")),
+            section_name="forcevla",
+        )
 
         self._enable_tunnel = bool(tunnel_cfg.get("enable", True))
         self._tunnel_target = str(tunnel_cfg.get("ssh_target", "a100-062"))
@@ -78,8 +82,9 @@ class ForceVLAPolicyClient:
 
         current_dir = Path(__file__).parent.resolve()
         web_infer_utils_path = current_dir / "web_infer_utils"
-        if web_infer_utils_path.exists() and str(web_infer_utils_path) not in sys.path:
-            sys.path.insert(0, str(web_infer_utils_path))
+        for path in [current_dir, web_infer_utils_path]:
+            if path.exists() and str(path) not in sys.path:
+                sys.path.insert(0, str(path))
 
         from web_infer_utils.openpi_client import websocket_client_policy
 
@@ -107,11 +112,14 @@ class ForceVLAPolicyClient:
         check: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         remote_cmd = " ".join(shlex.quote(arg) for arg in remote_args)
+        ssh_env = os.environ.copy()
+        ssh_env.pop("LD_LIBRARY_PATH", None)
         return subprocess.run(
             ["ssh", ssh_target, remote_cmd],
             check=check,
             capture_output=capture_output,
             text=True,
+            env=ssh_env,
         )
 
     def _remote_port_open(self, ssh_target: str, port: int) -> bool:
@@ -191,6 +199,7 @@ class ForceVLAPolicyClient:
                 max_size=None,
                 open_timeout=self._connect_timeout_s,
                 additional_headers=headers,
+                proxy=None,
             )
             msg = conn.recv(timeout=self._connect_timeout_s)
             conn.close()
@@ -297,27 +306,27 @@ class ForceVLAPolicyClient:
             )
 
         tunnel_spec = f"{self._tunnel_local_port}:{self._tunnel_remote_host}:{self._tunnel_remote_port}"
-        kill_cmd = (
-            f"pkill -f {shlex.quote(tunnel_spec + ' ' + self._tunnel_target)} >/dev/null 2>&1 || true"
-        )
         print(
             f"Opening SSH tunnel localhost:{self._tunnel_local_port} -> "
             f"{self._tunnel_target}:{self._tunnel_remote_host}:{self._tunnel_remote_port}"
         )
+        ssh_env = os.environ.copy()
+        ssh_env.pop("LD_LIBRARY_PATH", None)
         subprocess.run(
             [
-                "bash",
-                "-lc",
-                (
-                    f"{kill_cmd} && "
-                    f"ssh -f "
-                    f"-o ExitOnForwardFailure=yes "
-                    f"-o ServerAliveInterval=30 "
-                    f"-L {shlex.quote(tunnel_spec)} "
-                    f"{shlex.quote(self._tunnel_target)} -N"
-                ),
+                "ssh",
+                "-f",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-o",
+                "ServerAliveInterval=30",
+                "-L",
+                tunnel_spec,
+                self._tunnel_target,
+                "-N",
             ],
             check=True,
+            env=ssh_env,
         )
         self._own_tunnel = True
 
@@ -349,12 +358,6 @@ class ForceVLAPolicyClient:
         except Exception as exc:
             raise RuntimeError(f"Failed to connect to ForceVLA server at ws://{self._host}:{self._port}") from exc
 
-    def _resize_image(self, image: np.ndarray, size_hw: tuple[int, int]) -> np.ndarray:
-        height, width = size_hw
-        if cv2 is not None:
-            return cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
-        return np.array(Image.fromarray(image).resize((width, height), resample=Image.BILINEAR))
-
     def reset(self) -> None:
         return
 
@@ -370,6 +373,7 @@ class ForceVLAPolicyClient:
     ) -> dict[str, Any]:
         height, width = self._image_size
         prepared_images: dict[str, np.ndarray] = {}
+        display_items: list[tuple[str, np.ndarray]] = []
         for cam_name in self._camera_order:
             if cam_name in images:
                 img = images[cam_name]
@@ -377,14 +381,11 @@ class ForceVLAPolicyClient:
                 print(f"Warning: Camera '{cam_name}' not found, using black image")
                 img = np.zeros((height, width, 3), dtype=np.uint8)
 
-            img = np.asarray(img)
-            if img.ndim == 2:
-                img = np.repeat(img[..., None], 3, axis=-1)
-            if img.shape[0] != height or img.shape[1] != width:
-                img = self._resize_image(img, (height, width))
-            if img.dtype != np.uint8:
-                img = np.clip(img, 0, 255).astype(np.uint8)
+            img = self._image_preprocessor.process_image(img, cam_name)
             prepared_images[cam_name] = img
+            display_items.append((cam_name, img))
+
+        self._image_preprocessor.show_images(display_items)
 
         payload: dict[str, Any] = {
             self._base_camera: prepared_images[self._base_camera],
@@ -463,5 +464,8 @@ class ForceVLAPolicyClient:
                 )
             except Exception:
                 pass
+
+        if hasattr(self, "_image_preprocessor"):
+            self._image_preprocessor.close()
 
         print("ForceVLA policy closed")

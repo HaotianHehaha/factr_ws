@@ -1,0 +1,32 @@
+data:
+  h5_paths:
+    - /home/hanyu/Code/factr_ws/data_collection_final/runs/force_joint/force_joint_20260624_100558.h5
+  history: 64
+  validation_last_s: 40.0
+  input_keys:
+    - follower/q
+    - command/q_error
+    - follower/dq
+  target_key: force_sensor/wrench_filtered
+  time_key: time/timestamp_us
+  normalize_eps: 1.0e-6
+
+model:
+  type: lstm
+  input_dim: 21
+  output_dim: 6
+  hidden_size: 128
+  num_layers: 2
+  head_hidden_dim: 256
+  dropout: 0.1
+
+training:
+  seed: 42
+  device: auto
+  epochs: 30
+  batch_size: 256
+  learning_rate: 1.0e-3
+  weight_decay: 2.0e-5
+  num_workers: 2
+  grad_clip_norm: 1.0
+  output_dir: /home/hanyu/Code/factr_ws/data_collection_final/ft_correction/outputs/lstm_force_correction

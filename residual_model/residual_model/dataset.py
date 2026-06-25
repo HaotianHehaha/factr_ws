@@ -92,21 +92,6 @@ class ResidualHDF5Dataset(Dataset):
                 raise ValueError(f"{field} contains NaN or Inf")
         return arrays
 
-    def balanced_sampling_weights(self, indices: np.ndarray | list[int]) -> np.ndarray:
-        indices = np.asarray(indices, dtype=np.int64)
-        labels = self.gate_target.reshape(-1)[indices] >= 0.5
-        pos_count = int(np.count_nonzero(labels))
-        neg_count = int(labels.size - pos_count)
-        if pos_count == 0 or neg_count == 0:
-            raise ValueError(
-                "Balanced sampling requires both intervention and non-intervention samples "
-                f"in the selected split, got positives={pos_count}, negatives={neg_count}"
-            )
-        weights = np.empty(labels.shape[0], dtype=np.float64)
-        weights[labels] = 0.5 / pos_count
-        weights[~labels] = 0.5 / neg_count
-        return weights
-
     def __len__(self) -> int:
         return self.num_samples
 

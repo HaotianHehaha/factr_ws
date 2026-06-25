@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import os
 import select
 import signal
 import sys
 import termios
+import threading
 import time
 import traceback
 import tty
@@ -56,6 +58,55 @@ def resolve_path(path_value: str | Path | None, base_dir: Path) -> Path | None:
     return path
 
 
+def now_us() -> int:
+    return int(time.time() * 1e6)
+
+
+def _import_h5py() -> Any:
+    try:
+        import h5py
+    except ImportError as exc:
+        raise RuntimeError(
+            'h5py is required for reactive force recording. Install h5py or set recording.enabled: false.'
+        ) from exc
+    return h5py
+
+
+def _next_episode_index(output_dir: Path, prefix: str) -> int:
+    max_index = -1
+    for path in output_dir.glob(f'{prefix}_*.h5'):
+        remainder = path.stem[len(prefix) + 1:] if path.stem.startswith(f'{prefix}_') else ''
+        index_str = remainder.split('_', 1)[0]
+        try:
+            max_index = max(max_index, int(index_str))
+        except ValueError:
+            continue
+    return max_index + 1
+
+
+def _next_episode_path(output_dir: Path, prefix: str, index: int) -> Path:
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    return output_dir / f'{prefix}_{index:04d}_{timestamp}.h5'
+
+
+def _stack_or_empty(values: list[np.ndarray], trailing_shape: tuple[int, ...], dtype: np.dtype) -> np.ndarray:
+    if not values:
+        return np.zeros((0, *trailing_shape), dtype=dtype)
+    return np.stack(values, axis=0).astype(dtype, copy=False)
+
+
+def _pad_chunks(chunks: list[np.ndarray], width: int) -> tuple[np.ndarray, np.ndarray]:
+    if not chunks:
+        return np.zeros((0, 0, width), dtype=np.float32), np.zeros((0,), dtype=np.int32)
+    lengths = np.asarray([chunk.shape[0] for chunk in chunks], dtype=np.int32)
+    max_len = int(lengths.max(initial=0))
+    out = np.full((len(chunks), max_len, width), np.nan, dtype=np.float32)
+    for idx, chunk in enumerate(chunks):
+        chunk = np.asarray(chunk, dtype=np.float32).reshape(-1, width)
+        out[idx, :chunk.shape[0]] = chunk
+    return out, lengths
+
+
 class KeyboardController:
     def __init__(self) -> None:
         self._fd: int | None = None
@@ -98,6 +149,226 @@ class KeyboardController:
         self._fd = None
         self._orig_attrs = None
         self.enabled = False
+
+
+class ForceEpisodeRecorder:
+    def __init__(self, sensors: Any):
+        self.sensors = sensors
+        self._thread: threading.Thread | None = None
+        self._running = False
+        self._lock = threading.Lock()
+        self._last_rel_s = -1.0
+        self._timestamp_us: list[int] = []
+        self._relative_time_s: list[float] = []
+        self._wrench_raw: list[np.ndarray] = []
+
+    def start_episode(self) -> None:
+        with self._lock:
+            self._last_rel_s = -1.0
+            self._timestamp_us.clear()
+            self._relative_time_s.clear()
+            self._wrench_raw.clear()
+        self._running = True
+        self._thread = threading.Thread(target=self._poll_loop, daemon=True, name='force-episode-recorder')
+        self._thread.start()
+
+    def stop_episode(self) -> dict[str, np.ndarray]:
+        self._running = False
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        with self._lock:
+            timestamp_us = np.asarray(self._timestamp_us, dtype=np.int64)
+            relative_time_s = np.asarray(self._relative_time_s, dtype=np.float64)
+            raw = (
+                np.stack(self._wrench_raw, axis=0).astype(np.float32, copy=False)
+                if self._wrench_raw
+                else np.zeros((0, 6), dtype=np.float32)
+            )
+        filtered = self.sensors._filter_wrench_samples(raw) if raw.size else np.zeros((0, 6), dtype=np.float32)
+        return {
+            'timestamp_us': timestamp_us,
+            'relative_time_s': relative_time_s,
+            'wrench_raw': raw,
+            'wrench_filtered': filtered,
+        }
+
+    def _poll_loop(self) -> None:
+        interval_s = 1.0 / max(float(getattr(self.sensors, 'force_sampling_hz', 120.0)), 1e-6)
+        poll_interval_s = max(0.001, min(0.01, interval_s / 2.0))
+        while self._running:
+            self._poll_once()
+            time.sleep(poll_interval_s)
+
+    def _poll_once(self) -> None:
+        sampler = getattr(self.sensors, 'ft_sampler', None)
+        if sampler is None:
+            return
+
+        data = sampler.get_data()
+        new_samples: list[tuple[float, np.ndarray]] = []
+        with self._lock:
+            last_rel_s = self._last_rel_s
+        for key, values in data.items():
+            rel_s = float(key)
+            if rel_s > last_rel_s:
+                new_samples.append((rel_s, np.asarray(values, dtype=np.float32).reshape(6)))
+        if not new_samples:
+            return
+
+        new_samples.sort(key=lambda item: item[0])
+        perf_to_wall_us = time.time() * 1e6 - time.perf_counter() * 1e6
+        init_time = sampler.init_time
+        with self._lock:
+            for rel_s, wrench in new_samples:
+                if init_time is None:
+                    sample_timestamp_us = now_us()
+                else:
+                    sample_timestamp_us = int(perf_to_wall_us + (init_time + rel_s) * 1e6)
+                self._timestamp_us.append(sample_timestamp_us)
+                self._relative_time_s.append(rel_s)
+                self._wrench_raw.append(wrench)
+                self._last_rel_s = rel_s
+
+
+class ReactiveEpisodeBuffer:
+    def __init__(self) -> None:
+        self.policy_observation_timestamp_us: list[int] = []
+        self.policy_inference_timestamp_us: list[int] = []
+        self.policy_action_chunks: list[np.ndarray] = []
+        self.policy_force_chunks: list[np.ndarray] = []
+
+        self.control_timestamp_us: list[int] = []
+        self.control_step_index: list[int] = []
+        self.control_policy_chunk_index: list[int] = []
+        self.control_policy_action_index: list[int] = []
+        self.control_policy_action_pose7: list[np.ndarray] = []
+        self.control_policy_force_pred: list[np.ndarray] = []
+
+    def record_policy_chunk(
+        self,
+        observation_timestamp_us: int,
+        inference_timestamp_us: int,
+        action_chunk: np.ndarray,
+        force_chunk: np.ndarray,
+    ) -> int:
+        chunk_index = len(self.policy_action_chunks)
+        self.policy_observation_timestamp_us.append(int(observation_timestamp_us))
+        self.policy_inference_timestamp_us.append(int(inference_timestamp_us))
+        self.policy_action_chunks.append(np.asarray(action_chunk, dtype=np.float32).reshape(-1, 8).copy())
+        self.policy_force_chunks.append(np.asarray(force_chunk, dtype=np.float32).reshape(-1, 6).copy())
+        return chunk_index
+
+    def record_control_step(
+        self,
+        *,
+        timestamp_us: int,
+        step_index: int,
+        policy_chunk_index: int,
+        policy_action_index: int,
+        policy_action_pose7: np.ndarray,
+        policy_force_pred: np.ndarray,
+    ) -> None:
+        self.control_timestamp_us.append(int(timestamp_us))
+        self.control_step_index.append(int(step_index))
+        self.control_policy_chunk_index.append(int(policy_chunk_index))
+        self.control_policy_action_index.append(int(policy_action_index))
+        self.control_policy_action_pose7.append(np.asarray(policy_action_pose7, dtype=np.float32).reshape(8).copy())
+        self.control_policy_force_pred.append(np.asarray(policy_force_pred, dtype=np.float32).reshape(6).copy())
+
+
+class ReactiveForceH5Writer:
+    def __init__(self, output_dir: Path, prefix: str, config_text: str, config_path: Path, config: dict[str, Any]):
+        self.output_dir = output_dir
+        self.prefix = prefix
+        self.config_text = config_text
+        self.config_path = config_path
+        self.config = config
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.next_index = _next_episode_index(self.output_dir, self.prefix)
+
+    def save(
+        self,
+        *,
+        episode_idx: int,
+        total_steps: int,
+        episode_time_s: float,
+        force_sensor: dict[str, np.ndarray],
+        episode: ReactiveEpisodeBuffer,
+        error_message: str = '',
+    ) -> Path:
+        h5py = _import_h5py()
+        path = _next_episode_path(self.output_dir, self.prefix, self.next_index)
+        self.next_index += 1
+        save_start_time = time.perf_counter()
+
+        action_chunks, chunk_len = _pad_chunks(episode.policy_action_chunks, 8)
+        force_chunks, force_chunk_len = _pad_chunks(episode.policy_force_chunks, 6)
+        control_timestamp_us = np.asarray(episode.control_timestamp_us, dtype=np.int64)
+
+        with h5py.File(path, 'w') as h5:
+            h5.attrs['format'] = 'factr_force_reactive_episode/v1'
+            h5.attrs['saved_at_us'] = now_us()
+            h5.attrs['episode_idx'] = int(episode_idx)
+            h5.attrs['total_steps'] = int(total_steps)
+            h5.attrs['episode_time_s'] = float(episode_time_s)
+            h5.attrs['config_path'] = str(self.config_path)
+            h5.attrs['task_name'] = str(self.config.get('genie', {}).get('domain_name', ''))
+            h5.attrs['prompt'] = str(self.config.get('genie', {}).get('prompt', ''))
+            h5.attrs['error_message'] = str(error_message)
+
+            string_dtype = h5py.string_dtype(encoding='utf-8')
+            h5.create_dataset('config_yaml', data=self.config_text, dtype=string_dtype)
+
+            policy_group = h5.create_group('policy')
+            policy_group.create_dataset(
+                'observation_timestamp_us',
+                data=np.asarray(episode.policy_observation_timestamp_us, dtype=np.int64),
+            )
+            policy_group.create_dataset(
+                'inference_timestamp_us',
+                data=np.asarray(episode.policy_inference_timestamp_us, dtype=np.int64),
+            )
+            policy_group.create_dataset('action_chunk_pose7', data=action_chunks, compression='gzip')
+            policy_group.create_dataset('force_chunk_pred', data=force_chunks, compression='gzip')
+            policy_group.create_dataset('chunk_len', data=chunk_len)
+            policy_group.create_dataset('force_chunk_len', data=force_chunk_len)
+            policy_group.create_dataset(
+                'prompt',
+                data=str(self.config.get('genie', {}).get('prompt', '')),
+                dtype=string_dtype,
+            )
+
+            control_group = h5.create_group('control')
+            control_group.create_dataset('timestamp_us', data=control_timestamp_us)
+            control_group.create_dataset('step_index', data=np.asarray(episode.control_step_index, dtype=np.int64))
+            control_group.create_dataset(
+                'policy_chunk_index',
+                data=np.asarray(episode.control_policy_chunk_index, dtype=np.int64),
+            )
+            control_group.create_dataset(
+                'policy_action_index',
+                data=np.asarray(episode.control_policy_action_index, dtype=np.int64),
+            )
+            control_group.create_dataset(
+                'policy_action_pose7',
+                data=_stack_or_empty(episode.control_policy_action_pose7, (8,), np.float32),
+                compression='gzip',
+            )
+            control_group.create_dataset(
+                'policy_force_pred',
+                data=_stack_or_empty(episode.control_policy_force_pred, (6,), np.float32),
+                compression='gzip',
+            )
+
+            force_group = h5.create_group('force_sensor')
+            force_group.create_dataset('timestamp_us', data=force_sensor['timestamp_us'])
+            force_group.create_dataset('relative_time_s', data=force_sensor['relative_time_s'])
+            force_group.create_dataset('wrench_raw', data=force_sensor['wrench_raw'], compression='gzip')
+            force_group.create_dataset('wrench_filtered', data=force_sensor['wrench_filtered'], compression='gzip')
+
+        elapsed = time.perf_counter() - save_start_time
+        print(f'Finished writing reactive force recording {path} in {elapsed:.1f}s')
+        return path
 
 
 class ChunkFigureSaver:
@@ -353,6 +624,7 @@ class GenieForceCompareInferenceRunner:
         self.ik_cfg = config.get('ik', {})
         self.sensors_cfg = config.get('sensors', {})
         self.force_compare_cfg = config.get('force_compare', {})
+        self.recording_cfg = config.get('recording', {})
 
         self.max_steps = int(self.inference_cfg.get('max_steps', 500))
         self.num_episodes = int(self.inference_cfg.get('num_episodes', 1))
@@ -375,18 +647,26 @@ class GenieForceCompareInferenceRunner:
         self.feedback_reduce = str(self.force_compare_cfg.get('feedback_reduce', 'mean')).lower()
         self.image_camera_name = str(self.force_compare_cfg.get('image_camera_name', 'side_1'))
         self.reactive_step = max(1, int(self.force_compare_cfg.get('reactive_step', 10)))
-        reactive_gain_default = float(self.force_compare_cfg.get('reactive_K', 50.0))
-        reactive_gain_xyz_cfg = self.force_compare_cfg.get(
-            'reactive_K_xyz',
-            [reactive_gain_default, reactive_gain_default, reactive_gain_default],
+        self.reactive_force_error_ema_alpha = float(
+            self.force_compare_cfg.get('reactive_force_error_ema_alpha', 0.2)
         )
-        self.reactive_gain_xyz = np.asarray(reactive_gain_xyz_cfg, dtype=np.float32).reshape(-1)
-        if self.reactive_gain_xyz.shape != (3,):
+        if not 0.0 < self.reactive_force_error_ema_alpha <= 1.0:
             raise ValueError(
-                f'Expected force_compare.reactive_K_xyz to have shape [3], got {self.reactive_gain_xyz.shape}'
+                'force_compare.reactive_force_error_ema_alpha must be in the range (0, 1]'
             )
-        if np.any(self.reactive_gain_xyz == 0.0):
-            raise ValueError('force_compare.reactive_K_xyz must not contain zero')
+        self.reactive_force_to_velocity_gain = float(
+            self.force_compare_cfg.get(
+                'reactive_force_to_velocity_gain',
+                self.force_compare_cfg.get('force_to_velocity_gain', 0.01),
+            )
+        )
+        self.reactive_delta_clip_m = abs(float(self.force_compare_cfg.get('reactive_delta_clip_m', 0.002)))
+        self.reactive_force_error_threshold_n = abs(
+            float(self.force_compare_cfg.get('reactive_force_error_threshold_n', 0.5))
+        )
+        self.reactive_actual_fz_threshold_n = abs(
+            float(self.force_compare_cfg.get('reactive_actual_fz_threshold_n', 1.0))
+        )
         transition_matrix_cfg = self.force_compare_cfg.get(
             'transition_matrix',
             [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
@@ -400,11 +680,29 @@ class GenieForceCompareInferenceRunner:
         if save_dir is None:
             raise ValueError('force_compare.save_dir is required')
         self.figure_saver = ChunkFigureSaver(save_dir=save_dir, image_camera_name=self.image_camera_name)
+        self.recording_enabled = bool(self.recording_cfg.get('enabled', True))
+        self.h5_writer: ReactiveForceH5Writer | None = None
+        if self.recording_enabled:
+            domain_name = str(self.genie_cfg.get('domain_name') or self.config_path.stem)
+            output_default = ROOT / 'inference' / 'recordings' / domain_name
+            output_dir = resolve_path(self.recording_cfg.get('output_dir', output_default), self.config_dir)
+            if output_dir is None:
+                raise ValueError('recording.output_dir could not be resolved')
+            config_text = self.config_path.read_text(encoding='utf-8')
+            self.h5_writer = ReactiveForceH5Writer(
+                output_dir=output_dir,
+                prefix=str(self.recording_cfg.get('prefix', 'force_reactive')),
+                config_text=config_text,
+                config_path=self.config_path,
+                config=config,
+            )
 
         self.stop_requested = False
         self.end_episode_requested = False
         self.action_buffer: list[tuple[np.ndarray, np.ndarray]] = []
         self.last_q_target: np.ndarray | None = None
+        self._reactive_fz_error_ema: float | None = None
+        self._active_force_recorder: ForceEpisodeRecorder | None = None
         self.keyboard = KeyboardController()
         self._ensemble_force_warning_printed = False
 
@@ -557,13 +855,38 @@ class GenieForceCompareInferenceRunner:
 
         return np.stack(reduced, axis=0).astype(np.float32, copy=False)
 
-    def _compute_reactive_tool_delta(self, force_error_chunk: np.ndarray) -> np.ndarray:
+    def _compute_reactive_tool_delta(
+        self,
+        force_error_chunk: np.ndarray,
+        feedback_force_chunk: np.ndarray,
+    ) -> np.ndarray:
         force_error_chunk = np.asarray(force_error_chunk, dtype=np.float32).reshape(-1, 6)
-        if force_error_chunk.size == 0:
+        feedback_force_chunk = np.asarray(feedback_force_chunk, dtype=np.float32).reshape(-1, 6)
+        if force_error_chunk.size == 0 or feedback_force_chunk.size == 0:
             return np.zeros(3, dtype=np.float32)
 
-        mean_force_error = force_error_chunk[:, :3].mean(axis=0) / self.reactive_gain_xyz
-        delta_tool = self.transition_matrix @ mean_force_error
+        force_error_fz = float(force_error_chunk[-1, 2])
+        actual_fz = float(feedback_force_chunk[-1, 2])
+        if self._reactive_fz_error_ema is None:
+            self._reactive_fz_error_ema = force_error_fz
+        else:
+            alpha = self.reactive_force_error_ema_alpha
+            self._reactive_fz_error_ema = (
+                alpha * force_error_fz + (1.0 - alpha) * self._reactive_fz_error_ema
+            )
+
+        if (
+            abs(self._reactive_fz_error_ema) <= self.reactive_force_error_threshold_n
+            and abs(actual_fz) <= self.reactive_actual_fz_threshold_n
+        ):
+            return np.zeros(3, dtype=np.float32)
+
+        delta_fz = self._reactive_fz_error_ema * self.reactive_force_to_velocity_gain / self.control_hz
+
+        print(delta_fz)
+        delta_fz = float(np.clip(delta_fz, -self.reactive_delta_clip_m, self.reactive_delta_clip_m))
+        delta_force_frame = np.asarray([0.0, 0.0, delta_fz], dtype=np.float32)
+        delta_tool = self.transition_matrix @ delta_force_frame
         return np.asarray(delta_tool, dtype=np.float32).reshape(3)
 
     def _apply_reactive_position_correction(
@@ -626,6 +949,8 @@ class GenieForceCompareInferenceRunner:
         self.robot.update_gripper_state(target_gripper)
         self.last_q_target = q_target.astype(np.float32, copy=False)
 
+        time.sleep(1.0/self.control_hz-0.004)
+
         return {
             'ik_success': bool(ik_result.success),
             'position_error': float(ik_result.position_error),
@@ -653,6 +978,7 @@ class GenieForceCompareInferenceRunner:
         self.policy.reset()
         self.action_buffer.clear()
         self.last_q_target = None
+        self._reactive_fz_error_ema = None
         self.end_episode_requested = False
 
         step = 0
@@ -661,7 +987,14 @@ class GenieForceCompareInferenceRunner:
         position_errors: list[float] = []
         rotation_errors: list[float] = []
         force_error_chunks: list[np.ndarray] = []
+        episode = ReactiveEpisodeBuffer()
+        force_recorder: ForceEpisodeRecorder | None = None
+        saved_recording_path: Path | None = None
         episode_start_time = time.perf_counter()
+        if self.recording_enabled:
+            force_recorder = ForceEpisodeRecorder(self.sensors)
+            force_recorder.start_episode()
+            self._active_force_recorder = force_recorder
 
         while step < self.max_steps and not self.stop_requested and not self.end_episode_requested:
             self._poll_keyboard()
@@ -672,10 +1005,17 @@ class GenieForceCompareInferenceRunner:
                 raise RuntimeError('Lost connection to franka_server')
 
             _, genie_obs, images = self._build_policy_observation()
+            observation_timestamp_us = now_us()
             side_image = images.get(self.image_camera_name)
             response = self.policy.infer_with_response(genie_obs, self.use_ft_data)
             action_chunk = self._normalize_action_chunk(response['actions'])
             predicted_force_chunk = self._normalize_predicted_force_chunk(response, action_chunk.shape[0])
+            policy_chunk_index = episode.record_policy_chunk(
+                observation_timestamp_us=observation_timestamp_us,
+                inference_timestamp_us=now_us(),
+                action_chunk=action_chunk,
+                force_chunk=predicted_force_chunk,
+            )
 
             if self.action_execution_mode == 'full':
                 num_actions = action_chunk.shape[0]
@@ -703,10 +1043,22 @@ class GenieForceCompareInferenceRunner:
                         break
                     if self.action_execution_mode == 'ensemble':
                         action = self._temporal_ensemble_action(action_chunk, window_action_idx)
+                        policy_action_index = -1
                     else:
                         action = action_chunk[window_action_idx]
+                        policy_action_index = window_action_idx
 
+                    force_pred = predicted_force_chunk[min(window_action_idx, predicted_force_chunk.shape[0] - 1)]
+                    command_timestamp_us = now_us()
                     stats = self._execute_action(action)
+                    episode.record_control_step(
+                        timestamp_us=command_timestamp_us,
+                        step_index=step,
+                        policy_chunk_index=policy_chunk_index,
+                        policy_action_index=policy_action_index,
+                        policy_action_pose7=action,
+                        policy_force_pred=force_pred,
+                    )
                     position_errors.append(float(stats['position_error']))
                     rotation_errors.append(float(stats['rotation_error']))
                     if not bool(stats['ik_success']):
@@ -726,9 +1078,9 @@ class GenieForceCompareInferenceRunner:
                 force_feedback_chunks.append(feedback_force_chunk.astype(np.float32, copy=False))
 
                 future_start_idx = window_start + window_executed_steps
+                delta_tool = self._compute_reactive_tool_delta(force_error_chunk, feedback_force_chunk)
                 if future_start_idx < num_actions:
-                    delta_tool = self._compute_reactive_tool_delta(force_error_chunk)
-                    print(delta_tool)
+                    # print(delta_tool)
                     self._apply_reactive_position_correction(action_chunk, future_start_idx, delta_tool)
 
                 action_idx = future_start_idx
@@ -767,6 +1119,18 @@ class GenieForceCompareInferenceRunner:
                 f'time: {elapsed:.1f}s'
             )
 
+        if self.recording_enabled and force_recorder is not None and self.h5_writer is not None:
+            force_sensor = force_recorder.stop_episode()
+            self._active_force_recorder = None
+            saved_recording_path = self.h5_writer.save(
+                episode_idx=episode_idx,
+                total_steps=step,
+                episode_time_s=time.perf_counter() - episode_start_time,
+                force_sensor=force_sensor,
+                episode=episode,
+            )
+            print(f'Saved reactive force recording to {saved_recording_path}')
+
         episode_time = time.perf_counter() - episode_start_time
         if force_error_chunks:
             force_error_all = np.concatenate(force_error_chunks, axis=0)
@@ -792,11 +1156,14 @@ class GenieForceCompareInferenceRunner:
             'mean_torque_mae': mean_torque_mae,
             'mean_force_l2': mean_force_l2,
             'mean_torque_l2': mean_torque_l2,
+            'saved_recording_path': str(saved_recording_path) if saved_recording_path is not None else '',
         }
 
     def run(self) -> list[dict[str, Any]]:
         print(f'Starting force-compare inference for {self.num_episodes} episode(s)')
         print(f'Saving chunk figures to {self.figure_saver.save_dir}')
+        if self.h5_writer is not None:
+            print(f'Saving reactive force recordings to {self.h5_writer.output_dir}')
         if self.keyboard.enabled:
             print('Keyboard controls: press n to end current episode after this chunk, q to stop the run after this chunk.')
         stats_all: list[dict[str, Any]] = []
@@ -829,6 +1196,9 @@ class GenieForceCompareInferenceRunner:
         return stats_all
 
     def close(self) -> None:
+        if self._active_force_recorder is not None:
+            self._active_force_recorder.stop_episode()
+            self._active_force_recorder = None
         if hasattr(self, 'policy'):
             self.policy.close()
         if hasattr(self, 'robot'):
@@ -859,6 +1229,8 @@ def main() -> None:
         default=None,
         help='Override inference.max_steps',
     )
+    parser.add_argument('--output-dir', type=str, default=None, help='Override recording.output_dir')
+    parser.add_argument('--prefix', type=str, default=None, help='Override recording.prefix')
     args = parser.parse_args()
 
     config_path = resolve_path(args.config, Path.cwd())
@@ -870,6 +1242,10 @@ def main() -> None:
         config.setdefault('inference', {})['num_episodes'] = args.num_episodes
     if args.max_steps is not None:
         config.setdefault('inference', {})['max_steps'] = args.max_steps
+    if args.output_dir is not None:
+        config.setdefault('recording', {})['output_dir'] = args.output_dir
+    if args.prefix is not None:
+        config.setdefault('recording', {})['prefix'] = args.prefix
 
     runner = GenieForceCompareInferenceRunner(config=config, config_path=config_path)
 

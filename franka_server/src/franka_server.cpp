@@ -58,12 +58,12 @@ const char *mode_to_string(LeaderCommand::ControlMode mode)
 // const std::array<double, 7> K_GAINS = {600.0, 600.0, 600.0, 600.0, 250.0, 150.0,  50.0};
 // const std::array<double, 7> D_GAINS = { 50.0,  50.0,  50.0,  50.0,  30.0,  25.0,  15.0};
 
-// constexpr std::array<double, 7> K_GAINS = {120, 120, 120, 120, 45, 28, 12};
-// constexpr std::array<double, 7> D_GAINS =  {12, 12, 12, 12, 10, 7, 5};
+constexpr std::array<double, 7> K_GAINS = {120, 120, 120, 120, 45, 28, 12};
+constexpr std::array<double, 7> D_GAINS =  {10, 10, 10, 10, 8, 7, 5};
 
 
-constexpr std::array<double, 7> K_GAINS = {60.0, 60.0, 60.0, 60.0, 25.0, 15.0, 5.0};
-constexpr std::array<double, 7> D_GAINS = {5.0, 5.0, 5.0, 5.0, 3.0, 2.5, 1.5};
+// constexpr std::array<double, 7> K_GAINS = {60.0, 60.0, 60.0, 60.0, 25.0, 15.0, 5.0};
+// constexpr std::array<double, 7> D_GAINS = {5.0, 5.0, 5.0, 5.0, 3.0, 2.5, 1.5};
 
 constexpr double CMD_TIMEOUT_SECONDS = 0.5;
 
@@ -77,7 +77,7 @@ constexpr double CMD_TIMEOUT_SECONDS = 0.5;
 //
 // This replaces the hard per-cycle clamp and prevents Cartesian velocity spikes
 // regardless of how large an incoming ZMQ command jump is.
-constexpr double EMA_ALPHA = 0.005;
+constexpr double EMA_ALPHA = 0.01;
 
 // Franka "ready" home pose (radians)
 const std::array<double, 7> HOME_Q = {
@@ -191,6 +191,9 @@ int main(int argc, char **argv)
         LeaderCommand proto_cmd;
         uint64_t teleop_count = 0;
         uint64_t inference_count = 0;
+        std::array<double, 7> last_q{};
+        std::string last_source = "none";
+        bool has_last_q = false;
         auto last_print = std::chrono::steady_clock::now();
 
         while (g_running) {
@@ -211,6 +214,9 @@ int main(int argc, char **argv)
                         shared_data.has_teleop = true;
                     }
                     ++teleop_count;
+                    last_q = q_in;
+                    last_source = "teleop";
+                    has_last_q = true;
                 }
 
                 zmq::message_t inference_msg;
@@ -231,13 +237,22 @@ int main(int argc, char **argv)
                         shared_data.has_inference = true;
                     }
                     ++inference_count;
+                    last_q = q_in;
+                    last_source = "inference";
+                    has_last_q = true;
                 }
 
                 auto now = std::chrono::steady_clock::now();
                 double elapsed = std::chrono::duration<double>(now - last_print).count();
-                if (elapsed >= 0.5 && (teleop_count > 0 || inference_count > 0)) {
+                if (elapsed >= 0.5 && has_last_q) {
                     std::cout << "[ZMQ] rx teleop=" << teleop_count
-                              << " inference=" << inference_count << std::endl;
+                              << " inference=" << inference_count
+                              << " last=" << last_source << " q=[";
+                    for (int i = 0; i < 7; ++i) {
+                        std::cout << std::fixed << std::setprecision(3) << last_q[i];
+                        if (i < 6) std::cout << ", ";
+                    }
+                    std::cout << "]" << std::endl;
                     last_print = now;
                 }
 

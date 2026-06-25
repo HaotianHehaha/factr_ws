@@ -65,28 +65,84 @@ def compute_dual_head_loss(outputs, delta_target, gate_target, loss_cfg):
     }
 
 
+def train_step(model, batch, optimizer, device, loss_cfg):
+    force_history = batch["force_history"].to(device, non_blocking=True)
+    other_input = batch["other_input"].to(device, non_blocking=True)
+    delta_target = batch["delta_target"].to(device, non_blocking=True)
+    gate_target = batch["gate_target"].to(device, non_blocking=True)
+
+    outputs = model(force_history, other_input)
+    loss, metrics = compute_dual_head_loss(outputs, delta_target, gate_target, loss_cfg)
+
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    optimizer.step()
+
+    return metrics, int(delta_target.shape[0])
+
+
+def merge_batches(pos_batch, neg_batch):
+    import torch
+
+    merged = {}
+    for key in pos_batch.keys():
+        pos_value = pos_batch[key]
+        neg_value = neg_batch[key]
+        if torch.is_tensor(pos_value):
+            merged[key] = torch.cat([pos_value, neg_value], dim=0)
+        else:
+            merged[key] = [*pos_value, *neg_value]
+    return merged
+
+
+def next_or_restart(iterator, dataloader):
+    try:
+        return next(iterator), iterator
+    except StopIteration:
+        iterator = iter(dataloader)
+        return next(iterator), iterator
+
+
+def empty_train_totals() -> dict[str, float]:
+    return {"loss": 0.0, "delta_loss": 0.0, "gate_loss": 0.0, "gate_acc": 0.0}
+
+
+def finalize_train_totals(totals: dict[str, float], total_count: int, steps: int) -> dict[str, float]:
+    out = {key: value / max(total_count, 1) for key, value in totals.items()}
+    out["steps"] = int(steps)
+    out["samples"] = int(total_count)
+    return out
+
+
 def train_one_epoch(model, dataloader, optimizer, device, loss_cfg):
     model.train()
-    totals = {"loss": 0.0, "delta_loss": 0.0, "gate_loss": 0.0, "gate_acc": 0.0}
+    totals = empty_train_totals()
     total_count = 0
+    steps = 0
     for batch in dataloader:
-        force_history = batch["force_history"].to(device, non_blocking=True)
-        other_input = batch["other_input"].to(device, non_blocking=True)
-        delta_target = batch["delta_target"].to(device, non_blocking=True)
-        gate_target = batch["gate_target"].to(device, non_blocking=True)
-
-        outputs = model(force_history, other_input)
-        loss, metrics = compute_dual_head_loss(outputs, delta_target, gate_target, loss_cfg)
-
-        optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        optimizer.step()
-
-        batch_size = int(delta_target.shape[0])
+        metrics, batch_size = train_step(model, batch, optimizer, device, loss_cfg)
         for key in totals:
             totals[key] += float(metrics[key].detach().cpu()) * batch_size
         total_count += batch_size
-    return {key: value / max(total_count, 1) for key, value in totals.items()}
+        steps += 1
+    return finalize_train_totals(totals, total_count, steps)
+
+
+def train_one_epoch_balanced(model, pos_dataloader, neg_dataloader, optimizer, device, loss_cfg):
+    model.train()
+    totals = empty_train_totals()
+    total_count = 0
+    steps = 0
+    neg_iter = iter(neg_dataloader)
+    for pos_batch in pos_dataloader:
+        neg_batch, neg_iter = next_or_restart(neg_iter, neg_dataloader)
+        batch = merge_batches(pos_batch, neg_batch)
+        metrics, batch_size = train_step(model, batch, optimizer, device, loss_cfg)
+        for key in totals:
+            totals[key] += float(metrics[key].detach().cpu()) * batch_size
+        total_count += batch_size
+        steps += 1
+    return finalize_train_totals(totals, total_count, steps)
 
 
 def evaluate(model, dataloader, device, loss_cfg):
@@ -109,7 +165,10 @@ def evaluate(model, dataloader, device, loss_cfg):
             for key in totals:
                 totals[key] += float(metrics[key].detach().cpu()) * batch_size
             total_count += batch_size
-    return {key: value / max(total_count, 1) for key, value in totals.items()}
+    out = {key: value / max(total_count, 1) for key, value in totals.items()}
+    out["steps"] = int(len(dataloader))
+    out["samples"] = int(total_count)
+    return out
 
 
 def main() -> None:
@@ -117,7 +176,7 @@ def main() -> None:
 
     try:
         import torch
-        from torch.utils.data import DataLoader, Subset, WeightedRandomSampler
+        from torch.utils.data import DataLoader, Subset
     except ModuleNotFoundError as exc:
         raise ModuleNotFoundError(
             "Training requires PyTorch in the active environment. "
@@ -149,6 +208,9 @@ def main() -> None:
     )
     train_dataset = Subset(dataset, train_idx.tolist())
     val_dataset = Subset(dataset, val_idx.tolist()) if val_idx.size > 0 else None
+    train_labels = dataset.gate_target.reshape(-1)[train_idx]
+    train_pos_idx = train_idx[train_labels >= 0.5]
+    train_neg_idx = train_idx[train_labels < 0.5]
 
     device_cfg = str(train_cfg.get("device", "auto"))
     if device_cfg == "auto":
@@ -164,29 +226,52 @@ def main() -> None:
     ).to(device)
 
     batch_size = int(train_cfg.get("batch_size", 128))
+    if batch_size < 2:
+        raise ValueError(f"training.batch_size must be at least 2, got {batch_size}")
     num_workers = int(train_cfg.get("num_workers", 4))
     pin_memory = bool(train_cfg.get("pin_memory", device.type == "cuda"))
-    train_sampler = None
-    train_shuffle = True
-    if bool(data_cfg.get("balanced_sampling", True)):
-        weights = dataset.balanced_sampling_weights(train_idx)
-        train_sampler = WeightedRandomSampler(
-            weights=torch.as_tensor(weights, dtype=torch.double),
-            num_samples=len(train_dataset),
-            replacement=True,
+    use_balanced_batches = bool(data_cfg.get("balanced_sampling", True))
+    train_loader = None
+    train_pos_loader = None
+    train_neg_loader = None
+    pos_batch_size = batch_size // 2
+    neg_batch_size = batch_size - pos_batch_size
+    if use_balanced_batches:
+        if train_pos_idx.size == 0 or train_neg_idx.size == 0:
+            raise ValueError(
+                "Balanced batch training requires both intervention and non-intervention samples "
+                f"in the train split, got positives={train_pos_idx.size}, negatives={train_neg_idx.size}"
+            )
+        train_pos_dataset = Subset(dataset, train_pos_idx.tolist())
+        train_neg_dataset = Subset(dataset, train_neg_idx.tolist())
+        train_pos_loader = DataLoader(
+            train_pos_dataset,
+            batch_size=pos_batch_size,
+            shuffle=True,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+            drop_last=False,
+            persistent_workers=num_workers > 0,
         )
-        train_shuffle = False
-
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        shuffle=train_shuffle,
-        sampler=train_sampler,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-        drop_last=False,
-        persistent_workers=num_workers > 0,
-    )
+        train_neg_loader = DataLoader(
+            train_neg_dataset,
+            batch_size=neg_batch_size,
+            shuffle=True,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+            drop_last=len(train_neg_dataset) >= neg_batch_size,
+            persistent_workers=num_workers > 0,
+        )
+    else:
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=batch_size,
+            shuffle=True,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+            drop_last=False,
+            persistent_workers=num_workers > 0,
+        )
     val_loader = None
     if val_dataset is not None:
         val_loader = DataLoader(
@@ -219,8 +304,14 @@ def main() -> None:
     print(
         f"dataset samples: {len(dataset)} positives={dataset.positive_count} negatives={dataset.negative_count} "
         f"train={len(train_dataset)} val={0 if val_dataset is None else len(val_dataset)} "
-        f"balanced_sampling={train_sampler is not None}"
+        f"train_pos={train_pos_idx.size} train_neg={train_neg_idx.size} "
+        f"balanced_batches={use_balanced_batches}"
     )
+    if use_balanced_batches:
+        print(
+            f"balanced batch sizes: positive={pos_batch_size} negative={neg_batch_size}; "
+            "an epoch ends when the positive/intervention loader is exhausted"
+        )
     print(f"force_history_shape={dataset.force_history_shape} other_input_dim={dataset.other_input_dim} target_dim={dataset.target_dim}")
     print(f"device={device} output_dir={output_dir}")
 
@@ -231,9 +322,19 @@ def main() -> None:
 
     for epoch in range(1, epochs + 1):
         start = time.time()
-        train_metrics = train_one_epoch(model, train_loader, optimizer, device, loss_cfg)
+        if use_balanced_batches:
+            train_metrics = train_one_epoch_balanced(
+                model,
+                train_pos_loader,
+                train_neg_loader,
+                optimizer,
+                device,
+                loss_cfg,
+            )
+        else:
+            train_metrics = train_one_epoch(model, train_loader, optimizer, device, loss_cfg)
         val_metrics = evaluate(model, val_loader, device, loss_cfg)
-        global_step += len(train_loader)
+        global_step += int(train_metrics["steps"])
 
         train_loss = float(train_metrics["loss"])
         val_loss = None if val_metrics is None else float(val_metrics["loss"])
@@ -249,10 +350,14 @@ def main() -> None:
             "train_delta_loss": float(train_metrics["delta_loss"]),
             "train_gate_loss": float(train_metrics["gate_loss"]),
             "train_gate_acc": float(train_metrics["gate_acc"]),
+            "train_steps": int(train_metrics["steps"]),
+            "train_samples": int(train_metrics["samples"]),
             "val_loss": val_loss,
             "val_delta_loss": None if val_metrics is None else float(val_metrics["delta_loss"]),
             "val_gate_loss": None if val_metrics is None else float(val_metrics["gate_loss"]),
             "val_gate_acc": None if val_metrics is None else float(val_metrics["gate_acc"]),
+            "val_steps": None if val_metrics is None else int(val_metrics["steps"]),
+            "val_samples": None if val_metrics is None else int(val_metrics["samples"]),
             "best_val_loss": best_val_loss,
             "elapsed_s": time.time() - start,
         }

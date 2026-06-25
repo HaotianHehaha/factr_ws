@@ -110,6 +110,9 @@ class FACTRTeleop(ABC):
         
         self.set_up_communication()
         self._get_dynamixel_offsets()
+        self._last_raw_joint_pos = None
+        self._last_raw_joint_pos_unwrapped = None
+        self._last_raw_wrap_delta = np.zeros(self.num_motors)
         self._match_start_pos()
 
     def run(self):
@@ -251,6 +254,28 @@ class FACTRTeleop(ABC):
         self.set_leader_joint_torque(np.zeros(self.num_arm_joints), 0.0)
         self.driver.set_torque_mode(False)
 
+    def _unwrap_raw_joint_positions(self, joint_pos):
+        """
+        Keep Dynamixel present positions continuous across operating-mode changes.
+
+        Some X-series servos report a single-turn present position after switching
+        between position and current modes. Calibration offsets can be stored in a
+        multi-turn frame, so a direct raw-offset subtraction can create a false
+        +/-2pi jump. Unwrap each raw reading to the nearest previous reading.
+        """
+        joint_pos = np.asarray(joint_pos, dtype=float)
+        if self._last_raw_joint_pos_unwrapped is None:
+            reference = np.asarray(self.joint_offsets, dtype=float)
+        else:
+            reference = self._last_raw_joint_pos_unwrapped
+        unwrapped = joint_pos + 2.0 * np.pi * np.round(
+            (reference - joint_pos) / (2.0 * np.pi)
+        )
+        self._last_raw_joint_pos = joint_pos.copy()
+        self._last_raw_joint_pos_unwrapped = unwrapped.copy()
+        self._last_raw_wrap_delta = unwrapped - joint_pos
+        return unwrapped
+
     def get_leader_joint_states(self):
         """
         Returns the current joint positions and velocities of the leader arm and gripper,
@@ -258,6 +283,7 @@ class FACTRTeleop(ABC):
         """
         self.gripper_pos_prev = self.gripper_pos
         joint_pos, joint_vel = self.driver.get_positions_and_velocities()
+        joint_pos = self._unwrap_raw_joint_positions(joint_pos)
         joint_pos_arm = (
             joint_pos[0:self.num_arm_joints] - self.joint_offsets[0:self.num_arm_joints]
         ) * self.joint_signs[0:self.num_arm_joints]

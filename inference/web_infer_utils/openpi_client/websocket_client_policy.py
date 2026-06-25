@@ -50,6 +50,7 @@ class WebsocketClientPolicy(_base_policy.BasePolicy):
                     ping_interval=self._ping_interval,
                     ping_timeout=self._ping_timeout,
                     additional_headers=headers,
+                    proxy=None,
                 )
                 metadata = msgpack_numpy.unpackb(conn.recv())
                 return conn, metadata

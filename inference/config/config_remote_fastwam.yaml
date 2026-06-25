@@ -1,0 +1,138 @@
+franka:
+  hz: 30
+  reset_before_start: true
+  display_image: true
+
+fastwam:
+  host: "127.0.0.1"
+  port: 8000
+  api_key: null
+  prompt: "Erase the whiteboard."
+  camera_order:
+    - side_1
+    - side_2
+    - wrist
+  image_keys:
+    - side_1
+    - side_2
+    - wrist
+  image_size: [224, 224]
+  state_keys:
+    - ee_pose
+    - gripper_state
+  action_dim: 8
+  action_space: "ee_pose"
+  execution_step: 32
+  include_prompt: true
+  include_execution_step: false
+  # Optional: apply crop on the resized inference image, then resize back to image_size.
+  # video_transform_config_path: ../data_selection/configs/video_transform_wipe_vase_224.yaml
+  # display_preprocessed_image: true
+
+remote_server:
+  auto_start: false
+  reuse_existing: true
+  ssh_target: "a100-035"
+  workdir: "/data/FastWAM"
+  python_bin: "/root/miniconda3/envs/fastwam/bin/python"
+  task: "wipe_board_uncond_3cam224_1e-4"
+  checkpoint_path: "/data/FastWAM/runs/wipe_board_uncond_3cam224_1e-4/2026-06-04_17-31-24/checkpoints/weights/step_040000.pt"
+  dataset_stats: "/data/FastWAM/runs/wipe_board_uncond_3cam224_1e-4/2026-06-04_17-31-24/dataset_stats.json"
+  default_prompt: "Erase the whiteboard."
+  port: 8000
+  device: "cuda"
+  mixed_precision: "bf16"
+  num_inference_steps: 10
+  rand_device: "cpu"
+  tiled: false
+  load_text_encoder: false
+  return_normalized_actions: false
+  log_file: "/data/FastWAM/logs/serve_fastwam_wipe_board_8000.log"
+  startup_timeout_s: 240.0
+
+ssh_tunnel:
+  enable: true
+  ssh_target: "a100-035"
+  local_port: 8000
+  remote_host: "127.0.0.1"
+  remote_port: 8000
+  startup_timeout_s: 20.0
+
+inference:
+  max_steps: 5000
+  num_episodes: 10
+  control_hz: 30
+  action_execution_mode: full
+  action_execution_steps: 32
+  temporal_ensemble_exp: 0.01
+  max_joint_delta: 0.15
+
+robot:
+  teleop_config_path: ../../factr_teleoperator/src/factr_teleop/configs/franka_real.yaml
+  reset_joint_positions: [-0.021, -0.308, 0.035, -1.942, -0.101, 1.677, 0.788] #[-0.025, -0.262, -0.012, -1.968, -0.097, 1.683, 0.712] #
+  disconnect_timeout_s: 1.0
+  wait_for_state_timeout_s: 10.0
+  warmup_seconds: 0.5
+  initial_gripper_state: 0.0
+  open_threshold: 0.6
+  close_threshold: 0.4
+  open_if_above_threshold: true
+  reset_duration_s: 3.0
+
+ik:
+  xml_path: ../../factr_teleoperator/franka_fr3/fr3_with_hand.xml
+  frame_type: site
+  frame_name: custom_tcp
+  joint_names:
+    - fr3_joint1
+    - fr3_joint2
+    - fr3_joint3
+    - fr3_joint4
+    - fr3_joint5
+    - fr3_joint6
+    - fr3_joint7
+  keyframe: null
+  max_iters: 200
+  damping: 0.03
+  step_size: 0.7
+  position_tolerance: 0.002
+  rotation_tolerance: 0.04
+  position_weight: 1.0
+  rotation_weight: 0.35
+
+sensors:
+  enable_force: false
+  force_sampling_hz: 120.0
+  force_cutoff_hz: 10.0
+  force_lowpass_order: 2
+  force_chunk_size: 60
+  display_image: true
+  ati_config:
+    ip: 192.168.1.1
+    test_times: 3000
+  realsense_cameras:
+    wrist:
+      serial_number: "405622072676"
+      width: 640
+      height: 480
+      fps: 30.0
+      exposure: 40000
+      depth: false
+      crop: [0, null, 0, null]
+    side_1:
+      serial_number: "243322072209"
+      width: 1280
+      height: 720
+      fps: 30.0
+      exposure: 40000
+      depth: false
+      crop: [0, null, 0, null]
+    side_2:
+      serial_number: "347622076290"
+      width: 1280
+      height: 720
+      fps: 30.0
+      exposure: 40000
+      depth: false
+      crop: [0, null, 0, null]
+  image_crop: {}

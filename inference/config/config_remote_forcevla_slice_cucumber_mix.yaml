@@ -7,44 +7,56 @@ forcevla:
   host: "127.0.0.1"
   port: 18000
   api_key: null
-  prompt: "Erase the whiteboard."
+  prompt: "Slice the cucumber."
   camera_order:
     - wrist
     - side_1
     - side_2
   image_size: [224, 224]
+  # Optional: apply crop on the resized inference image, then resize back to image_size.
+  # Keep disabled unless the checkpoint was trained with the same transform.
+  # display_preprocessed_image: true
+  # video_transform_config_path: ../data_selection/configs/video_transform_wipe_vase_224.yaml
   base_camera: "side_1"
   wrist_camera: "wrist"
   right_camera: "side_2"
   execution_step: 30
   action_dim: 7
+  action_space: "joint_qcmd"
   include_prompt: true
   include_execution_step: true
 
 remote_server:
-  auto_start: true
+  auto_start: false
   reuse_existing: true
   ssh_target: "a100-062"
   workdir: "/data/ForceVLA"
   python_bin: "/data/miniconda3-yanzeyu/envs/forcevla/bin/python"
-  policy_config: "forcevla_wipe_board_joint_3view_lora_traverse"
-  checkpoint_dir: "/data/ForceVLA/checkpoints/forcevla_wipe_board_joint_3view_lora_traverse/wipe_board_joint_3view_lora_traverse_20260420_1955/49999"
+  policy_config: "forcevla_slice_cucumber_mix_root_4gpu"
+  checkpoint_dir: "/data/ForceVLA/checkpoints/forcevla_slice_cucumber_mix_root_4gpu/joint_qcmd_slice_cucumber_mix_4gpu_20260514_222406/29999"
   port: 8000
-  log_file: "/tmp/forcevla_wipe_board_8000.log"
+  log_file: "/data/ForceVLA/logs/serve_forcevla_slice_cucumber_mix_8000_20260515.log"
   startup_timeout_s: 240.0
 
 recording:
   auto_start_each_episode: true
   enable_keyboard_toggle: true
-  local_dir: ./recordings/forcevla_wipe_board
-  filename_prefix: three_view
+  local_dir: ./recordings/forcevla_slice_cucumber_mix
+  filename_prefix: forcevla_slice_cucumber_mix_three_view
   fps: 30.0
   codec: "mp4v"
   display_frame_size: [400, 300]
-  window_name: "joint_inference"
+  window_name: "forcevla_slice_cucumber_mix_joint_inference"
   upload_to_remote_checkpoint: true
   ssh_target: "a100-062"
-  remote_dir: "/data/ForceVLA/checkpoints/forcevla_wipe_board_joint_3view_lora_traverse/wipe_board_joint_3view_lora_traverse_20260420_1955/49999/recordings"
+  remote_dir: "/data/ForceVLA/checkpoints/forcevla_slice_cucumber_mix_root_4gpu/joint_qcmd_slice_cucumber_mix_4gpu_20260514_222406/29999/recordings"
+
+debug:
+  action: true
+  control: true
+  action_print_every_chunks: 1
+  action_log_path: ./recordings/forcevla_slice_cucumber_mix/action_debug.csv
+  control_log_path: ./recordings/forcevla_slice_cucumber_mix/control_debug.csv
 
 ssh_tunnel:
   enable: true
@@ -66,7 +78,7 @@ inference:
 
 robot:
   teleop_config_path: ../factr_teleoperator/src/factr_teleop/configs/franka_real.yaml
-  reset_joint_positions: [0.028, -0.454, -0.005, -2.158, -0.054, 1.750, 0.868]
+  reset_joint_positions: [-0.106, -0.311, 0.037, -1.991, -0.003, 1.726, 0.634]
   disconnect_timeout_s: 1.0
   wait_for_state_timeout_s: 10.0
   warmup_seconds: 0.5

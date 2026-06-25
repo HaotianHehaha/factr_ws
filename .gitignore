@@ -43,3 +43,5 @@ lerobot_data/
 
 *.safetensors
 residual_model/outputs
+data_collection_final/ft_correction/outputs
+inference/tmp

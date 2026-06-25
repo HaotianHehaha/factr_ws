@@ -4,8 +4,9 @@ data:
   val_ratio: 0.1
   seed: 42
   normalize_eps: 1.0e-6
-  # true: use a WeightedRandomSampler so each epoch samples intervention/non-intervention data at about 1:1.
-  # Requires samples/intervention_label in the HDF5 dataset.
+  # true: split train data into intervention/non-intervention subsets and build each batch from both.
+  # For batch_size=128, each step uses 64 intervention + 64 non-intervention samples.
+  # One epoch ends when the intervention subset has been iterated once.
   balanced_sampling: true
 
 model:

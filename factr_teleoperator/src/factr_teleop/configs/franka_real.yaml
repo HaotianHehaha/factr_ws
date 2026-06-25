@@ -24,8 +24,8 @@ dynamixel:
     "XC330_T288_T", "XC330_T288_T", "XC330_T288_T"]
   joint_signs: [1, 1, 1, -1, 1, -1, 1, -1]
   # Calibration offsets (example values, should be recalibrated)
-  joint_offsets: [4.712389, 1.963495, 3.141593, 2.356194, 3.141593, 4.712389, 
-      0.785398, 1.629088]
+  joint_offsets: [4.712389, 5.890486, 3.141593, 2.356194, 3.141593, 4.712389, 
+      0.785398, 1.567728]
 
 arm_teleop:
   leader_urdf: "factr_teleop_franka.urdf"
@@ -43,11 +43,11 @@ gripper_teleop:
   actuation_range: 0.8
 
 controller:
-  frequency: 500
+  frequency: 120
   torque_feedback:
     enable: true
     gain: 8.0
-    damping: 0.0
+    damping: 0.04
     motor_scalar: 94.5652173913
     scale: 1.0           # multiply final feedback torque: >1 = stronger feel, <1 = lighter feel
   gravity_comp:

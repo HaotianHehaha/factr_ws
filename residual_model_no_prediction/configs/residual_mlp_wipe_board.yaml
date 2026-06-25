@@ -1,0 +1,59 @@
+data:
+  sample_h5: /home/hanyu/Code/factr_ws/inference/recordings/wipe_board/wipe_board_residual_samples_t03.h5
+  stats_json: /home/hanyu/Code/factr_ws/inference/recordings/wipe_board/wipe_board_residual_samples_t03_stats.json
+  val_ratio: 0.1
+  seed: 42
+  normalize_eps: 1.0e-6
+  # true: split train data into intervention/non-intervention subsets and build each batch from both.
+  # For batch_size=128, each step uses 64 intervention + 64 non-intervention samples.
+  # One epoch ends when the intervention subset has been iterated once.
+  balanced_sampling: true
+
+model:
+  # Force history encoder is trained from scratch. No external safetensors checkpoint is loaded.
+  force_encoder:
+    input_dim: 360
+    output_dim: 256
+    hidden_dims: [256, 256]
+    activation: gelu
+    dropout: 0.1
+
+  force_projection:
+    output_dim: 64
+
+  # Shared trunk before branching into the gate and delta heads.
+  shared_mlp:
+    hidden_dims: [256, 256]
+    activation: gelu
+    dropout: 0.1
+
+  # Predicts normalized delta_action_label with shape [2*T0*7].
+  delta_head:
+    hidden_dims: [256, 128]
+
+  # Predicts one intervention logit. sigmoid(logit) is used as residual gate probability.
+  gate_head:
+    hidden_dims: [128, 64]
+
+loss:
+  # MSE weight for normalized delta action regression.
+  delta_weight: 1.0
+  # BCEWithLogits weight for intervention/non-intervention gate classification.
+  gate_weight: 1.0
+  # true: non-intervention samples also train the delta head toward zero labels.
+  # false: delta loss is computed only on intervention_label=1 samples.
+  delta_loss_on_all: true
+
+training:
+  output_dir: /home/hanyu/Code/factr_ws/residual_model_no_prediction/outputs/wipe_board_t03
+  device: cuda:0
+  seed: 42
+  batch_size: 128
+  num_workers: 0
+  pin_memory: true
+  epochs: 500
+  lr: 3.0e-4
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  weight_decay: 1.0e-6
+  save_every: 100

@@ -22,6 +22,12 @@ pyserial = "*"
 pyzmq = "*"
 protobuf = "*"
 libprotobuf = "*"
+websockets = "*"
+opencv = "*"
+pillow = "*"
+scipy = "*"
+msgpack-python = "*"
+h5py = "*"
 
 # C++ build toolchain
 cmake = ">=3.16"
@@ -41,6 +47,10 @@ grpcio-tools = "*"
 "dynamixel-sdk" = ">=4.0.3"
 factr-dynamixel = { path = "factr_teleoperator", editable = true }
 data-collection-relay = { path = "data_collection_relay", editable = true }
+pyrealsense2 = "*"
+netft = "*"
+glog = "*"
+easyhid = "*"
 
 [tasks]
 # Generate Python protobuf bindings (must run before sim/real)

@@ -1,0 +1,21 @@
+# Crop format follows data_collection_final camera config:
+# [y0, y1, x0, x1]
+# Use null for y1/x1 to keep the frame boundary.
+#
+# This variant is for ForceVLA/TA-VLA inference with image_size: [224, 224].
+
+defaults:
+  output_size: [224, 224]
+
+cameras:
+  - name: side_1
+    crop: [0, 149, 84, 224]
+    output_size: [224, 224]
+
+  - name: side_2
+    crop: [0, null, 0, null]
+    output_size: [224, 224]
+
+  - name: wrist
+    crop: [0, null, 0, null]
+    output_size: [224, 224]

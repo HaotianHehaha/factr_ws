@@ -1,0 +1,147 @@
+franka:
+  hz: 30
+  reset_before_start: true
+  display_image: true
+
+tavla:
+  host: "127.0.0.1"
+  port: 18001
+  api_key: null
+  prompt: "Peel the cucumber."
+  camera_order:
+    - wrist
+    - side_1
+    - side_2
+  image_size: [224, 224]
+  # Optional: apply crop on the resized inference image, then resize back to image_size.
+  # Keep disabled unless the checkpoint was trained with the same transform.
+  # display_preprocessed_image: true
+  # video_transform_config_path: ../data_selection/configs/video_transform_wipe_vase_224.yaml
+  base_camera: "side_1"
+  wrist_camera: "wrist"
+  right_camera: "side_2"
+  execution_step: 30
+  action_dim: 8
+  action_space: "cartesian_ee"
+  cartesian_rotation_format: "quat_xyzw"
+  include_prompt: true
+  include_execution_step: true
+
+remote_server:
+  auto_start: false
+  reuse_existing: true
+  ssh_target: "a100-062"
+  workdir: "/data/TA-VLA"
+  python_bin: "/data/miniconda3-yanzeyu/envs/forcevla/bin/python"
+  policy_config: "pi0_lora_peel_cucumber_mix_ee_wrench_history_root_8gpu"
+  checkpoint_dir: "/data/TA-VLA/checkpoints/pi0_lora_peel_cucumber_mix_ee_wrench_history_root_8gpu/ee_peel_cucumber_mix_8gpu_20260519_002007/29999"
+  port: 8001
+  log_file: "/data/TA-VLA/logs/serve_tavla_ee_peel_cucumber_mix_8001.log"
+  startup_timeout_s: 240.0
+
+recording:
+  auto_start_each_episode: true
+  enable_keyboard_toggle: true
+  local_dir: ./recordings/tavla_peel_cucumber_mix_ee
+  filename_prefix: tavla_peel_cucumber_mix_ee_three_view
+  fps: 30.0
+  codec: "mp4v"
+  display_frame_size: [400, 300]
+  window_name: "tavla_peel_cucumber_mix_ee_inference"
+  upload_to_remote_checkpoint: true
+  ssh_target: "a100-062"
+  remote_dir: "/data/TA-VLA/checkpoints/pi0_lora_peel_cucumber_mix_ee_wrench_history_root_8gpu/ee_peel_cucumber_mix_8gpu_20260519_002007/29999/recordings"
+
+debug:
+  action: false
+  control: false
+  action_print_every_chunks: 1
+  action_log_path: ./recordings/tavla_peel_cucumber_mix_ee/action_debug.csv
+  control_log_path: ./recordings/tavla_peel_cucumber_mix_ee/control_debug.csv
+
+ssh_tunnel:
+  enable: true
+  ssh_target: "a100-062"
+  local_port: 18001
+  remote_host: "127.0.0.1"
+  remote_port: 8001
+  startup_timeout_s: 20.0
+
+inference:
+  max_steps: 5000
+  num_episodes: 10
+  control_hz: 30
+  action_execution_mode: partial
+  action_execution_steps: 30
+  temporal_ensemble_exp: 0.01
+  use_force_data: true
+  max_joint_delta: 0.15
+
+robot:
+  teleop_config_path: ../factr_teleoperator/src/factr_teleop/configs/franka_real.yaml
+  reset_joint_positions: [-0.067, -0.222, 0.033, -1.912, -0.048, 1.742, 0.765]
+  disconnect_timeout_s: 1.0
+  wait_for_state_timeout_s: 10.0
+  warmup_seconds: 0.5
+  initial_gripper_state: 0.0
+  open_threshold: 0.6
+  close_threshold: 0.4
+  open_if_above_threshold: true
+  reset_duration_s: 3.0
+
+ik:
+  xml_path: ../factr_teleoperator/franka_fr3/fr3_with_hand.xml
+  frame_type: site
+  frame_name: custom_tcp
+  joint_names:
+    - fr3_joint1
+    - fr3_joint2
+    - fr3_joint3
+    - fr3_joint4
+    - fr3_joint5
+    - fr3_joint6
+    - fr3_joint7
+  keyframe: null
+  max_iters: 200
+  damping: 0.03
+  step_size: 0.7
+  position_tolerance: 0.002
+  rotation_tolerance: 0.04
+  position_weight: 1.0
+  rotation_weight: 0.35
+
+sensors:
+  force_sampling_hz: 120.0
+  force_cutoff_hz: 10.0
+  force_lowpass_order: 2
+  force_chunk_size: 60
+  display_image: true
+  ati_config:
+    ip: 192.168.1.1
+    test_times: 3000
+  realsense_cameras:
+    wrist:
+      serial_number: "405622072676"
+      width: 640
+      height: 480
+      fps: 30.0
+      exposure: 40000
+      depth: false
+      crop: [0, null, 0, null]
+    side_1:
+      serial_number: "243322072209"
+      width: 1280
+      height: 720
+      fps: 30.0
+      exposure: 40000
+      depth: false
+      crop: [0, null, 0, null]
+    side_2:
+      serial_number: "347622076290"
+      width: 1280
+      height: 720
+      fps: 30.0
+      exposure: 40000
+      depth: false
+      crop: [0, null, 0, null]
+  image_crop: {}

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import os
 import select
 import shlex
@@ -21,7 +22,7 @@ import yaml
 from scipy.spatial.transform import Rotation
 
 ROOT = Path(__file__).resolve().parents[1]
-for path in [ROOT, ROOT / "factr_teleoperator" / "src"]:
+for path in [ROOT, ROOT / "factr_teleoperator" / "src", ROOT / "data_collection_final" / "src"]:
     path_str = str(path)
     if path_str not in sys.path:
         sys.path.insert(0, path_str)
@@ -98,19 +99,24 @@ class KeyboardController:
 
 
 class ForceVLAWipeBoardInferenceRunner:
+    policy_client_cls = ForceVLAPolicyClient
+    policy_config_key = "forcevla"
+    policy_display_name = "ForceVLA"
+
     def __init__(self, config: dict[str, Any], config_path: str | Path):
         self.config = config
         self.config_path = Path(config_path).resolve()
         self.config_dir = self.config_path.parent
 
         self.franka_cfg = config.get("franka", {})
-        self.forcevla_cfg = config.get("forcevla", {})
+        self.forcevla_cfg = config.get(self.policy_config_key, {})
         self.inference_cfg = config.get("inference", {})
         self.robot_cfg = config.get("robot", {})
         self.ik_cfg = config.get("ik", {})
         self.sensors_cfg = config.get("sensors", {})
         self.remote_server_cfg = config.get("remote_server", {})
         self.recording_cfg = config.get("recording", {})
+        self.debug_cfg = config.get("debug", {})
 
         self.max_steps = int(self.inference_cfg.get("max_steps", 500))
         self.num_episodes = int(self.inference_cfg.get("num_episodes", 1))
@@ -125,20 +131,58 @@ class ForceVLAWipeBoardInferenceRunner:
         self.reset_duration_s = float(self.robot_cfg.get("reset_duration_s", 3.0))
         self.warmup_seconds = float(self.robot_cfg.get("warmup_seconds", 0.5))
         self.camera_order = list(self.forcevla_cfg.get("camera_order", ["wrist", "side_1", "side_2"]))
+        self.action_space = str(
+            self.forcevla_cfg.get("action_space", self.inference_cfg.get("action_space", "cartesian_ee"))
+        ).lower()
+        if self.action_space in {"joint", "q_cmd"}:
+            self.action_space = "joint_qcmd"
+        if self.action_space not in {"cartesian_ee", "joint_qcmd"}:
+            raise ValueError(
+                f"Unsupported {self.policy_display_name} action_space {self.action_space!r}; "
+                "expected 'cartesian_ee' or 'joint_qcmd'"
+            )
         self.action_dim = int(self.forcevla_cfg.get("action_dim", 7))
-        if self.action_dim != 7:
-            raise ValueError(f"Expected ForceVLA action_dim == 7, got {self.action_dim}")
+        default_rotation_format = "quat_xyzw" if self.action_space == "cartesian_ee" and self.action_dim == 8 else "rpy"
+        self.cartesian_rotation_format = str(
+            self.forcevla_cfg.get("cartesian_rotation_format", default_rotation_format)
+        ).lower()
+        if self.cartesian_rotation_format in {"quat", "quaternion", "pose7"}:
+            self.cartesian_rotation_format = "quat_xyzw"
+        if self.cartesian_rotation_format not in {"rpy", "quat_xyzw"}:
+            raise ValueError(
+                f"Unsupported cartesian_rotation_format {self.cartesian_rotation_format!r}; "
+                "expected 'rpy' or 'quat_xyzw'"
+            )
+        if self.action_space == "joint_qcmd" and self.action_dim != 7:
+            raise ValueError(f"Expected {self.policy_display_name} joint_qcmd action_dim == 7, got {self.action_dim}")
+        if self.action_space == "cartesian_ee":
+            if self.cartesian_rotation_format == "rpy" and self.action_dim != 7:
+                raise ValueError(
+                    f"Expected {self.policy_display_name} cartesian_ee rpy action_dim == 7 "
+                    f"([x,y,z,roll,pitch,yaw,gripper]), got {self.action_dim}"
+                )
+            if self.cartesian_rotation_format == "quat_xyzw" and self.action_dim != 8:
+                raise ValueError(
+                    f"Expected {self.policy_display_name} cartesian_ee quat_xyzw action_dim == 8 "
+                    f"([x,y,z,qx,qy,qz,qw,gripper]), got {self.action_dim}"
+                )
 
         self.stop_requested = False
         self.end_episode_requested = False
         self.action_buffer: list[tuple[np.ndarray, np.ndarray]] = []
         self.last_q_target: np.ndarray | None = None
         self.keyboard = KeyboardController()
-        self.policy: ForceVLAPolicyClient | None = None
+        self.policy: Any | None = None
         self.robot: RobotClient | None = None
         self.sensors: SensorSuite | None = None
         self.ik: MuJoCoIKBridge | None = None
         self.current_episode_idx = -1
+        self.action_debug_enabled = bool(self.debug_cfg.get("action", False))
+        self.action_debug_print_every_chunks = max(1, int(self.debug_cfg.get("action_print_every_chunks", 1)))
+        self.action_debug_log_path = resolve_path(self.debug_cfg.get("action_log_path"), self.config_dir)
+        self.control_debug_enabled = bool(self.debug_cfg.get("control", self.action_debug_enabled))
+        self.control_debug_log_path = resolve_path(self.debug_cfg.get("control_log_path"), self.config_dir)
+        self._action_debug_chunk_index = 0
 
         local_recording_dir_default = ROOT / "inference" / "recordings" / self.config_path.stem
         recording_local_dir = resolve_path(self.recording_cfg.get("local_dir", local_recording_dir_default), self.config_dir)
@@ -165,15 +209,17 @@ class ForceVLAWipeBoardInferenceRunner:
         if teleop_config_path is None:
             raise ValueError("robot.teleop_config_path is required")
 
-        xml_default = ROOT / "factr_teleoperator" / "franka_fr3" / "fr3_with_hand.xml"
-        xml_path = resolve_path(self.ik_cfg.get("xml_path", xml_default), self.config_dir)
-        if xml_path is None:
-            raise ValueError("ik.xml_path is required")
+        xml_path = None
+        if self.action_space == "cartesian_ee":
+            xml_default = ROOT / "factr_teleoperator" / "franka_fr3" / "fr3_with_hand.xml"
+            xml_path = resolve_path(self.ik_cfg.get("xml_path", xml_default), self.config_dir)
+            if xml_path is None:
+                raise ValueError("ik.xml_path is required for action_space=cartesian_ee")
 
         display_image = bool(self.sensors_cfg.get("display_image", self.franka_cfg.get("display_image", False)))
 
         try:
-            self.policy = ForceVLAPolicyClient(config)
+            self.policy = self.policy_client_cls(config, config_base_dir=self.config_dir)
             self.sensors = SensorSuite(
                 camera_order=self.camera_order,
                 camera_configs=self.sensors_cfg.get("realsense_cameras"),
@@ -199,20 +245,24 @@ class ForceVLAWipeBoardInferenceRunner:
                 open_if_above_threshold=bool(self.robot_cfg.get("open_if_above_threshold", True)),
             )
             self.robot.wait_for_state(timeout_s=float(self.robot_cfg.get("wait_for_state_timeout_s", 10.0)))
-            self.ik = MuJoCoIKBridge(
-                xml_path=str(xml_path),
-                frame_type=self.ik_cfg.get("frame_type", "site"),
-                frame_name=self.ik_cfg.get("frame_name", "custom_tcp"),
-                keyframe=self.ik_cfg.get("keyframe"),
-                joint_names=self.ik_cfg.get("joint_names"),
-                max_iters=int(self.ik_cfg.get("max_iters", 200)),
-                damping=float(self.ik_cfg.get("damping", 0.03)),
-                step_size=float(self.ik_cfg.get("step_size", 0.7)),
-                position_tolerance=float(self.ik_cfg.get("position_tolerance", 0.002)),
-                rotation_tolerance=float(self.ik_cfg.get("rotation_tolerance", 0.04)),
-                position_weight=float(self.ik_cfg.get("position_weight", 1.0)),
-                rotation_weight=float(self.ik_cfg.get("rotation_weight", 0.35)),
-            )
+            if self.action_space == "cartesian_ee":
+                assert xml_path is not None
+                self.ik = MuJoCoIKBridge(
+                    xml_path=str(xml_path),
+                    frame_type=self.ik_cfg.get("frame_type", "site"),
+                    frame_name=self.ik_cfg.get("frame_name", "custom_tcp"),
+                    keyframe=self.ik_cfg.get("keyframe"),
+                    joint_names=self.ik_cfg.get("joint_names"),
+                    max_iters=int(self.ik_cfg.get("max_iters", 200)),
+                    damping=float(self.ik_cfg.get("damping", 0.03)),
+                    step_size=float(self.ik_cfg.get("step_size", 0.7)),
+                    position_tolerance=float(self.ik_cfg.get("position_tolerance", 0.002)),
+                    rotation_tolerance=float(self.ik_cfg.get("rotation_tolerance", 0.04)),
+                    position_weight=float(self.ik_cfg.get("position_weight", 1.0)),
+                    rotation_weight=float(self.ik_cfg.get("rotation_weight", 0.35)),
+                )
+            else:
+                self.ik = None
         except Exception:
             self.close()
             raise
@@ -241,13 +291,17 @@ class ForceVLAWipeBoardInferenceRunner:
 
         remote_dir = self.recording_remote_dir.rstrip("/")
         remote_path = f"{remote_dir}/{local_path.name}"
+        ssh_env = os.environ.copy()
+        ssh_env.pop("LD_LIBRARY_PATH", None)
         subprocess.run(
             ["ssh", self.recording_remote_target, f"mkdir -p {shlex.quote(remote_dir)}"],
             check=True,
+            env=ssh_env,
         )
         subprocess.run(
             ["scp", str(local_path), f"{self.recording_remote_target}:{remote_path}"],
             check=True,
+            env=ssh_env,
         )
         return f"{self.recording_remote_target}:{remote_path}"
 
@@ -341,8 +395,131 @@ class ForceVLAWipeBoardInferenceRunner:
         if actions.ndim == 1:
             actions = actions[None, :]
         if actions.shape[1] != self.action_dim:
-            raise ValueError(f"Expected ForceVLA action chunk dim == {self.action_dim}, got {actions.shape}")
+            raise ValueError(
+                f"Expected {self.policy_display_name} {self.action_space} action chunk dim == "
+                f"{self.action_dim}, got {actions.shape}"
+            )
         return actions
+
+    @staticmethod
+    def _format_joint_vector(vector: np.ndarray) -> str:
+        return np.array2string(
+            np.asarray(vector, dtype=np.float32),
+            precision=3,
+            suppress_small=True,
+            floatmode="fixed",
+        )
+
+    def _log_joint_action_debug(self, step: int, q_current: np.ndarray, action_chunk: np.ndarray) -> None:
+        if not self.action_debug_enabled or self.action_space != "joint_qcmd":
+            return
+        if action_chunk.shape[0] == 0:
+            return
+
+        chunk_index = self._action_debug_chunk_index
+        self._action_debug_chunk_index += 1
+        q_current = np.asarray(q_current, dtype=np.float32).reshape(7)
+        q_target_raw = np.asarray(action_chunk[0, :7], dtype=np.float32).reshape(7)
+        q_target_clipped = clip_joint_delta(q_target_raw, q_current, self.max_joint_delta)
+        raw_delta = q_target_raw - q_current
+        clipped_delta = q_target_clipped - q_current
+
+        if chunk_index % self.action_debug_print_every_chunks == 0:
+            print(
+                "[ACTION_DEBUG] "
+                f"episode={self.current_episode_idx + 1} step={step} chunk={chunk_index} "
+                f"q={self._format_joint_vector(q_current)} "
+                f"target_raw={self._format_joint_vector(q_target_raw)} "
+                f"delta_raw={self._format_joint_vector(raw_delta)} "
+                f"delta_clipped={self._format_joint_vector(clipped_delta)}"
+            )
+
+        if self.action_debug_log_path is None:
+            return
+
+        self.action_debug_log_path.parent.mkdir(parents=True, exist_ok=True)
+        write_header = not self.action_debug_log_path.exists() or self.action_debug_log_path.stat().st_size == 0
+        with open(self.action_debug_log_path, "a", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            if write_header:
+                header = ["timestamp", "episode", "step", "chunk"]
+                for prefix in ["q", "target_raw", "target_clipped", "delta_raw", "delta_clipped"]:
+                    header.extend(f"{prefix}_{idx}" for idx in range(7))
+                writer.writerow(header)
+            writer.writerow(
+                [
+                    datetime.now().isoformat(timespec="microseconds"),
+                    self.current_episode_idx + 1,
+                    step,
+                    chunk_index,
+                    *q_current.tolist(),
+                    *q_target_raw.tolist(),
+                    *q_target_clipped.tolist(),
+                    *raw_delta.tolist(),
+                    *clipped_delta.tolist(),
+                ]
+            )
+
+    def _log_joint_control_debug(
+        self,
+        *,
+        step: int,
+        chunk_index: int,
+        action_index: int,
+        q_before: np.ndarray,
+        q_target_raw: np.ndarray,
+        q_target_clipped: np.ndarray,
+        q_after: np.ndarray,
+    ) -> None:
+        if not self.control_debug_enabled or self.action_space != "joint_qcmd":
+            return
+        if self.control_debug_log_path is None:
+            return
+
+        q_before = np.asarray(q_before, dtype=np.float32).reshape(7)
+        q_target_raw = np.asarray(q_target_raw, dtype=np.float32).reshape(7)
+        q_target_clipped = np.asarray(q_target_clipped, dtype=np.float32).reshape(7)
+        q_after = np.asarray(q_after, dtype=np.float32).reshape(7)
+        raw_delta = q_target_raw - q_before
+        clipped_delta = q_target_clipped - q_before
+        observed_delta = q_after - q_before
+        tracking_error = q_target_clipped - q_after
+
+        self.control_debug_log_path.parent.mkdir(parents=True, exist_ok=True)
+        write_header = not self.control_debug_log_path.exists() or self.control_debug_log_path.stat().st_size == 0
+        with open(self.control_debug_log_path, "a", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f)
+            if write_header:
+                header = ["timestamp", "episode", "step", "chunk", "action_index"]
+                for prefix in [
+                    "q_before",
+                    "target_raw",
+                    "target_clipped",
+                    "q_after",
+                    "delta_raw",
+                    "delta_clipped",
+                    "delta_observed",
+                    "tracking_error",
+                ]:
+                    header.extend(f"{prefix}_{idx}" for idx in range(7))
+                writer.writerow(header)
+            writer.writerow(
+                [
+                    datetime.now().isoformat(timespec="microseconds"),
+                    self.current_episode_idx + 1,
+                    int(step),
+                    int(chunk_index),
+                    int(action_index),
+                    *q_before.tolist(),
+                    *q_target_raw.tolist(),
+                    *q_target_clipped.tolist(),
+                    *q_after.tolist(),
+                    *raw_delta.tolist(),
+                    *clipped_delta.tolist(),
+                    *observed_delta.tolist(),
+                    *tracking_error.tolist(),
+                ]
+            )
 
     def _temporal_ensemble_action(self, new_actions: np.ndarray, step_in_chunk: int) -> np.ndarray:
         chunk_size = new_actions.shape[0]
@@ -366,10 +543,47 @@ class ForceVLAWipeBoardInferenceRunner:
             return action_sum / weight_sum
         return self.action_buffer[-1][0][step_in_chunk]
 
-    def _execute_action(self, action: np.ndarray) -> dict[str, float | bool]:
+    def _execute_action(
+        self,
+        action: np.ndarray,
+        *,
+        step: int = -1,
+        chunk_index: int = -1,
+        action_index: int = -1,
+    ) -> dict[str, float | bool]:
         action = np.asarray(action, dtype=np.float32).reshape(-1)
-        target_pose7 = xyz_rpy_to_pose7(action[:6])
-        target_gripper = float(action[6])
+        if self.action_space == "joint_qcmd":
+            robot_obs = self.robot.get_observation()
+            q_target_raw = action[:7].astype(np.float32, copy=False)
+            q_target = clip_joint_delta(q_target_raw, robot_obs.q, self.max_joint_delta)
+            self.robot.send_joint_command(q_target)
+            self.last_q_target = q_target.astype(np.float32, copy=False)
+            time.sleep(max(0.0, 1.0 / self.control_hz - 0.004))
+            q_after = self.robot.get_observation().q
+            self._log_joint_control_debug(
+                step=step,
+                chunk_index=chunk_index,
+                action_index=action_index,
+                q_before=robot_obs.q,
+                q_target_raw=q_target_raw,
+                q_target_clipped=q_target,
+                q_after=q_after,
+            )
+            return {
+                "ik_success": True,
+                "position_error": float(np.linalg.norm(q_target - robot_obs.q)),
+                "rotation_error": 0.0,
+            }
+
+        if self.ik is None:
+            raise RuntimeError("IK bridge is not initialized for cartesian_ee action execution")
+        if self.cartesian_rotation_format == "quat_xyzw":
+            target_pose7 = action[:7].astype(np.float32, copy=True)
+            target_pose7[3:7] = normalize_quaternion_xyzw(target_pose7[3:7])
+            target_gripper = float(action[7])
+        else:
+            target_pose7 = xyz_rpy_to_pose7(action[:6])
+            target_gripper = float(action[6])
 
         robot_obs = self.robot.get_observation()
         q_seed = robot_obs.q if self.last_q_target is None else self.last_q_target
@@ -384,6 +598,7 @@ class ForceVLAWipeBoardInferenceRunner:
         self.robot.send_joint_command(q_target)
         self.robot.update_gripper_state(target_gripper)
         self.last_q_target = q_target.astype(np.float32, copy=False)
+        time.sleep(max(0.0, 1.0 / self.control_hz - 0.004))
 
         return {
             "ik_success": bool(ik_result.success),
@@ -414,6 +629,7 @@ class ForceVLAWipeBoardInferenceRunner:
             self.sensors.clear_ft_buffer()
             self.policy.reset()
             self.action_buffer.clear()
+            self._action_debug_chunk_index = 0
             self.last_q_target = None
             self.end_episode_requested = False
 
@@ -431,9 +647,10 @@ class ForceVLAWipeBoardInferenceRunner:
                 if not self.robot.is_connected():
                     raise RuntimeError("Lost connection to franka_server")
 
-                _, forcevla_obs = self._build_policy_observation()
+                q_obs, forcevla_obs = self._build_policy_observation()
                 action_chunk = self.policy.infer(forcevla_obs)
                 action_chunk = self._normalize_action_chunk(action_chunk)
+                self._log_joint_action_debug(step, q_obs, action_chunk)
 
                 if self.action_execution_mode == "full":
                     num_actions = action_chunk.shape[0]
@@ -451,7 +668,12 @@ class ForceVLAWipeBoardInferenceRunner:
                     else:
                         action = action_chunk[action_idx]
 
-                    stats = self._execute_action(action)
+                    stats = self._execute_action(
+                        action,
+                        step=step,
+                        chunk_index=self._action_debug_chunk_index - 1,
+                        action_index=action_idx,
+                    )
                     position_errors.append(float(stats["position_error"]))
                     rotation_errors.append(float(stats["rotation_error"]))
                     if not bool(stats["ik_success"]):
@@ -461,13 +683,20 @@ class ForceVLAWipeBoardInferenceRunner:
                 elapsed = time.perf_counter() - episode_start_time
                 last_pos_error = position_errors[-1] if position_errors else float("nan")
                 last_rot_error = rotation_errors[-1] if rotation_errors else float("nan")
-                print(
-                    f"Steps: {step}/{self.max_steps} | "
-                    f"IK failures: {ik_failures} | "
-                    f"last pos err: {last_pos_error:.4f} m | "
-                    f"last rot err: {last_rot_error:.4f} rad | "
-                    f"time: {elapsed:.1f}s"
-                )
+                if self.action_space == "joint_qcmd":
+                    print(
+                        f"Steps: {step}/{self.max_steps} | "
+                        f"last joint delta: {last_pos_error:.4f} rad | "
+                        f"time: {elapsed:.1f}s"
+                    )
+                else:
+                    print(
+                        f"Steps: {step}/{self.max_steps} | "
+                        f"IK failures: {ik_failures} | "
+                        f"last pos err: {last_pos_error:.4f} m | "
+                        f"last rot err: {last_rot_error:.4f} rad | "
+                        f"time: {elapsed:.1f}s"
+                    )
 
             episode_time = time.perf_counter() - episode_start_time
             return {
@@ -482,7 +711,7 @@ class ForceVLAWipeBoardInferenceRunner:
             self._finalize_display_recording(upload=True, reason=f"episode {episode_idx + 1} end")
 
     def run(self) -> list[dict[str, Any]]:
-        print(f"Starting ForceVLA wipe-board inference for {self.num_episodes} episode(s)")
+        print(f"Starting {self.policy_display_name} wipe-board inference for {self.num_episodes} episode(s)")
         if self.keyboard.enabled:
             print("Keyboard controls: press r to start/stop three-view recording, n to end current episode, q to stop the run.")
         if self.recording_auto_start_each_episode:
@@ -503,14 +732,22 @@ class ForceVLAWipeBoardInferenceRunner:
         print("Inference Summary")
         print("=" * 30)
         for stats in stats_all:
-            print(
-                f"Episode {stats['episode_idx'] + 1}: "
-                f"steps={stats['total_steps']}, "
-                f"time={stats['episode_time']:.1f}s, "
-                f"ik_failures={stats['ik_failures']}, "
-                f"mean_pos_err={stats['mean_position_error']:.4f} m, "
-                f"mean_rot_err={stats['mean_rotation_error']:.4f} rad"
-            )
+            if self.action_space == "joint_qcmd":
+                print(
+                    f"Episode {stats['episode_idx'] + 1}: "
+                    f"steps={stats['total_steps']}, "
+                    f"time={stats['episode_time']:.1f}s, "
+                    f"mean_joint_delta={stats['mean_position_error']:.4f} rad"
+                )
+            else:
+                print(
+                    f"Episode {stats['episode_idx'] + 1}: "
+                    f"steps={stats['total_steps']}, "
+                    f"time={stats['episode_time']:.1f}s, "
+                    f"ik_failures={stats['ik_failures']}, "
+                    f"mean_pos_err={stats['mean_position_error']:.4f} m, "
+                    f"mean_rot_err={stats['mean_rotation_error']:.4f} rad"
+                )
         return stats_all
 
     def close(self) -> None:
@@ -548,6 +785,12 @@ def main() -> None:
         default=None,
         help="Override inference.max_steps",
     )
+    parser.add_argument(
+        "--max-joint-delta",
+        type=float,
+        default=None,
+        help="Override inference.max_joint_delta for joint_qcmd actions",
+    )
     args = parser.parse_args()
 
     config_path = resolve_path(args.config, Path.cwd())
@@ -559,6 +802,8 @@ def main() -> None:
         config.setdefault("inference", {})["num_episodes"] = args.num_episodes
     if args.max_steps is not None:
         config.setdefault("inference", {})["max_steps"] = args.max_steps
+    if args.max_joint_delta is not None:
+        config.setdefault("inference", {})["max_joint_delta"] = args.max_joint_delta
 
     runner: ForceVLAWipeBoardInferenceRunner | None = None
 

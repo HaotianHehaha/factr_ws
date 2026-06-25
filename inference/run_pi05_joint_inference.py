@@ -16,12 +16,6 @@ from typing import Any
 import numpy as np
 import yaml
 
-try:
-    import cv2
-except ImportError:
-    cv2 = None
-    from PIL import Image
-
 
 ROOT = Path(__file__).resolve().parents[1]
 for path in [ROOT, ROOT / 'factr_teleoperator' / 'src']:
@@ -30,6 +24,7 @@ for path in [ROOT, ROOT / 'factr_teleoperator' / 'src']:
         sys.path.insert(0, path_str)
 
 from inference.runtime import RobotClient, SensorSuite, clip_joint_delta
+from inference.video_transform import VideoTransformPreprocessor, resolve_optional_path
 
 
 def load_yaml(path: str | Path) -> dict[str, Any]:
@@ -92,8 +87,9 @@ class KeyboardController:
 
 
 class Pi05PolicyClient:
-    def __init__(self, config: dict[str, Any]):
+    def __init__(self, config: dict[str, Any], config_base_dir: str | Path | None = None):
         pi05_cfg = config.get('pi05', {})
+        config_base_dir_path = None if config_base_dir is None else Path(config_base_dir).resolve()
 
         self._host = str(pi05_cfg.get('host', '127.0.0.1'))
         self._port = int(pi05_cfg.get('port', 8001))
@@ -108,6 +104,13 @@ class Pi05PolicyClient:
         self._use_reset_prompt_tag = bool(pi05_cfg.get('use_reset_prompt_tag', True))
         self._image_key_prefix = str(pi05_cfg.get('image_key_prefix', 'observation'))
         self._state_key = str(pi05_cfg.get('state_key', 'observation/state/q'))
+        self._image_preprocessor = VideoTransformPreprocessor(
+            image_size=self._image_size,
+            config_path=resolve_optional_path(pi05_cfg.get('video_transform_config_path'), config_base_dir_path),
+            display_preprocessed_image=bool(pi05_cfg.get('display_preprocessed_image', False)),
+            display_window_name=str(pi05_cfg.get('display_window_name', 'pi05 Input Preview')),
+            section_name='pi05',
+        )
 
         self._policy = None
         self._need_reset = True
@@ -145,12 +148,6 @@ class Pi05PolicyClient:
                 else:
                     raise RuntimeError(f'Failed to connect to pi05 server after {max_retries} attempts') from exc
 
-    def _resize_image(self, image: np.ndarray, size_hw: tuple[int, int]) -> np.ndarray:
-        height, width = size_hw
-        if cv2 is not None:
-            return cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
-        return np.array(Image.fromarray(image).resize((width, height), resample=Image.BILINEAR))
-
     def reset(self) -> None:
         self._need_reset = True
         if self._policy is not None:
@@ -172,6 +169,7 @@ class Pi05PolicyClient:
     ) -> dict[str, np.ndarray]:
         height, width = self._image_size
         prepared: dict[str, np.ndarray] = {}
+        display_items: list[tuple[str, np.ndarray]] = []
         for cam_name in self._camera_order:
             if cam_name in images:
                 img = images[cam_name]
@@ -179,15 +177,11 @@ class Pi05PolicyClient:
                 print(f"Warning: Camera '{cam_name}' not found, using black image")
                 img = np.zeros((height, width, 3), dtype=np.uint8)
 
-            img = np.asarray(img)
-            if img.ndim == 2:
-                img = np.repeat(img[..., None], 3, axis=-1)
-            if img.shape[0] != height or img.shape[1] != width:
-                img = self._resize_image(img, (height, width))
-            if img.dtype != np.uint8:
-                img = np.clip(img, 0, 255).astype(np.uint8)
+            img = self._image_preprocessor.process_image(img, cam_name)
             prepared[f'{self._image_key_prefix}/{cam_name}'] = img
+            display_items.append((cam_name, img))
 
+        self._image_preprocessor.show_images(display_items)
         prepared[self._state_key] = np.asarray(state, dtype=np.float32).reshape(-1)
         return prepared
 
@@ -238,6 +232,8 @@ class Pi05PolicyClient:
                 except Exception:
                     pass
         self._policy = None
+        if hasattr(self, '_image_preprocessor'):
+            self._image_preprocessor.close()
         print('pi05 policy closed')
 
 
@@ -304,7 +300,7 @@ class Pi05JointAngleInferenceRunner:
             open_if_above_threshold=bool(self.robot_cfg.get('open_if_above_threshold', True)),
         )
         self.robot.wait_for_state(timeout_s=float(self.robot_cfg.get('wait_for_state_timeout_s', 10.0)))
-        self.policy = Pi05PolicyClient(config)
+        self.policy = Pi05PolicyClient(config, config_base_dir=self.config_dir)
 
     def request_stop(self) -> None:
         self.stop_requested = True
@@ -376,6 +372,9 @@ class Pi05JointAngleInferenceRunner:
         raw_delta = q_target_raw - robot_obs.q
         command_delta = q_target - robot_obs.q
         was_clipped = bool(np.any(np.abs(q_target - q_target_raw) > 1e-6))
+
+        time.sleep(1.0/self.control_hz-0.004)
+
         return {
             'raw_delta_max': float(np.max(np.abs(raw_delta))),
             'command_delta_max': float(np.max(np.abs(command_delta))),

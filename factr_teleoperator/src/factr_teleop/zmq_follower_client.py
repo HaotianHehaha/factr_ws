@@ -276,6 +276,7 @@ class ZMQFollowerClient:
         tau_leader,
         follower_state,         # teleop_pb2.FollowerState or None
         gripper_action: int = 0,
+        active_mode: int = 0,
     ):
         """Pack one aligned control tick into a TeleopFrame and publish on relay_pub.
 
@@ -286,6 +287,7 @@ class ZMQFollowerClient:
             tau_leader:     7-element array — leader applied torques [N·m].
             follower_state: latest teleop_pb2.FollowerState snapshot (may be None).
             gripper_action: 0=none, 1=OPEN fired, 2=CLOSE fired this tick.
+            active_mode:    0=unknown, 1=teleop, 2=inference/follow_external.
         """
         if self._relay_pub is None:
             logger.warning("[ZMQ] TeleopFrame relay PUB is disabled; frame not sent")
@@ -302,6 +304,7 @@ class ZMQFollowerClient:
             frame.follower_ee_pose.extend(follower_state.ee_pose)
         frame.gripper_action = gripper_action
         frame.timestamp_us = int(time.time() * 1e6)
+        frame.active_mode = int(active_mode)
         try:
             self._relay_pub.send(frame.SerializeToString(), flags=zmq.NOBLOCK)
         except Exception as e:

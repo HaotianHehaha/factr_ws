@@ -26,7 +26,7 @@ python rerun_hdf5.py \
 
 e.g.
 ```
-uv run python rerun_hdf5.py   --data-dir /home/hanyu/Code/factr_ws/data_collection_final/runs/peel_the_cucumber   --pattern "*.h5" --start 0 --end 2
+uv run python rerun_hdf5.py   --data-dir /home/hanyu/Code/factr_ws/data_collection_final/runs/pivot_box   --pattern "*.h5" --start 0 --end 2
 ```
 
 ```bash
@@ -41,14 +41,14 @@ python qcmd_to_cmd_ee_pose.py \
 
 e.g.
 ```
-python qcmd_to_cmd_ee_pose.py   /home/hanyu/Code/factr_ws/data_collection_final/runs/peel_the_cucumber   --xml-path /home/hanyu/Code/factr_ws/factr_teleoperator/franka_fr3/fr3_with_hand.xml   --frame-type site   --frame-name custom_tcp   --overwrite
+python qcmd_to_cmd_ee_pose.py   /home/hanyu/Code/factr_ws/data_collection_final/runs/pivot_box   --xml-path /home/hanyu/Code/factr_ws/factr_teleoperator/franka_fr3/fr3_with_hand.xml   --frame-type site   --frame-name custom_tcp   --overwrite 
 ```
 
 convert to lerobot dataset format
 
 e.g.
 ```
-python hdf5_to_lerobot_multirate.py --input-dir /home/hanyu/Code/factr_ws/data_collection_final/runs/peel_the_cucumber --output-root /home/hanyu/Code/factr_ws/lerobot_data --domain peel_cucumber --task-name 'Peel the cucumber.' --overwrite
+python hdf5_to_lerobot_multirate.py --input-dir /home/hanyu/Code/factr_ws/data_collection_final/runs/wipe_vase --output-root /home/hanyu/Code/factr_ws/lerobot_data --domain wipe_vase_origin --task-name 'Wipe the vase.' --overwrite 
 ```
 
 manual trim with Rerun, then convert
@@ -77,9 +77,11 @@ Notes for the manual-trim workflow:
 send to server
 
 ```
-rsync -avhP -e "ssh -p 18122" /home/hanyu/Code/factr_ws/lerobot_data/peel_cucumber root@110.157.241.3:/root/lerobot_data/
+rsync -avhP -e "ssh -p 18122" /home/hanyu/Code/factr_ws/lerobot_data/wipe_vase_origin root@110.157.241.3:/root/lerobot_data/
 
-rsync -avhP -e "ssh -p 18124" /home/hanyu/Code/factr_ws/lerobot_data/press_button_30fps root@110.157.241.3:/root/lerobot_data/
+rsync -avhP -e "ssh -p 18122" root@110.157.241.3:/root/ForceWM/outputs/peel_cucumber/action_post_ft_v3_pred/2026_04_25_10_25_04/step_20000  /home/hanyu/Code/factr_ws/ckpt/
+
+rsync -avhP -e "ssh -p 18124" /home/hanyu/Code/factr_ws/lerobot_data/slice_cucumber_mix root@110.157.241.3:/root/lerobot_data/
 ```
 
 ## Notes

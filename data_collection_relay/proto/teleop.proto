@@ -72,4 +72,7 @@ message TeleopFrame {
 
     // Single wall-clock timestamp for the whole frame
     int64  timestamp_us = 10;
+
+    // Active upstream controller for logging: 1=teleop, 2=inference/follow_external
+    int32  active_mode = 11;
 }

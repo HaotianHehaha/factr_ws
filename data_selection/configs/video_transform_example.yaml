@@ -7,7 +7,7 @@ defaults:
 
 cameras:
   - name: side_1
-    crop: [ 16, 144, 64, 240]
+    crop: [ 0, 128, 96, 256]
     output_size: [256, 192]
 
   - name: side_2
